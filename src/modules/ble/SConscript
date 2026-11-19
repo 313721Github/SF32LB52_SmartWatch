@@ -1,0 +1,16 @@
+from building import *
+
+cwd = GetCurrentDir()
+
+# 本批只有头文件；后续实现保存到本目录后才会被收集。
+src = Glob('*.c')
+
+# 使用SDK已经定义的服务开关，不另造第二个BLE启用开关。
+group = DefineGroup(
+    'watch_ble_module',
+    src,
+    depend=['BSP_BLE_SIBLES'],
+    CPPPATH=[cwd]
+)
+
+Return('group')

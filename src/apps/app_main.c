@@ -7,7 +7,9 @@
 #include "sensor_service.h"
 #include "time_service.h"
 #include "motion_service.h"
-
+#ifdef BSP_BLE_SIBLES
+#include "ble_service.h"
+#endif
 #define APP_EVENT_QUEUE_DEPTH  8U
 #define APP_THREAD_STACK_SIZE  2048U
 #define APP_THREAD_PRIORITY    18U
@@ -64,6 +66,10 @@ rt_err_t app_main_init(void)
     rt_err_t result;
     uint32_t motion_start_request_id = 0U;
     rt_err_t motion_result;
+
+#ifdef BSP_BLE_SIBLES
+    rt_err_t ble_result;
+#endif
 
     if (g_app_initialized == RT_TRUE)
     {
@@ -298,7 +304,26 @@ rt_err_t app_main_init(void)
             "service thread started, "
             "device readiness is asynchronous\n");
     }
+#ifdef BSP_BLE_SIBLES
+    /*
+     * 本地业务已经启动，再建立独立BLE服务。
+     * RT_EOK只表示项目资源与worker建立，不表示栈READY或广播成功。
+     * BLE失败属于降级，不破坏现有输入、UI、时间和运动业务。
+     */
+    ble_result = ble_service_init();
 
+    if (ble_result != RT_EOK)
+    {
+        rt_kprintf("[APP][BLE][WARN] init failed: %d, "
+                   "local services remain available\n",
+                   (int)ble_result);
+    }
+    else
+    {
+        rt_kprintf("[APP][BLE] worker started; "
+                   "stack readiness is asynchronous\n");
+    }
+#endif
     return RT_EOK;
 
 }

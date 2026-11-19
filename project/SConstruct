@@ -13,6 +13,9 @@ PrepareEnv()
 
 ################################## change rtconfig.xxx to customize build ########################################
 
+# 使用固定SDK的LCPU子工程，由构建系统处理嵌入与安装代码。
+AddLCPU(SIFLI_SDK, rtconfig.CHIP)
+
 # Add bootloader project
 AddBootLoader(SIFLI_SDK,rtconfig.CHIP)
 
