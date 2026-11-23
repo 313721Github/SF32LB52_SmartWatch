@@ -29,6 +29,7 @@ typedef enum
     UI_EVENT_SOURCE_SYSTEM,
     UI_EVENT_SOURCE_TEST,
     UI_EVENT_SOURCE_TOUCH,
+    UI_EVENT_SOURCE_BLE,   // BLE命令提交的业务通知，保留已有来源的数值。
     UI_EVENT_SOURCE_COUNT
 } ui_event_source_t;
 

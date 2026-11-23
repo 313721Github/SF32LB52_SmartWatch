@@ -54,7 +54,8 @@ rt_err_t ble_port_start_advertising(watch_ble_error_t *error);
 
 /* 普通线程查询；只复制内部诊断，不访问SDK或等待worker。 */
 rt_err_t ble_port_get_diag(watch_ble_port_diag_t *diag);
-
+//向SDK提交一份RESULT或STATUS通知
+int ble_port_notify(uint8_t conn_idx,watch_ble_gatt_value_t kind,uint8_t *data,uint16_t length);
 #ifdef __cplusplus
 }
 #endif

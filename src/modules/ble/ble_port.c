@@ -3,6 +3,7 @@
 #include <rthw.h>
 #include <string.h>
 
+#include "ble_protocol.h"
 #include "bf0_ble_gap.h"
 #include "bf0_sibles.h"
 #include "bf0_ble_gatt.h"
@@ -41,14 +42,41 @@
     {0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x52, 0x9C, \
      0x33, 0x4E, 0x25, 0x7A, 0x02, 0x00, 0x57, 0x7E}
 
+// COMMAND：接收V1命令分片。
+#define WATCH_BLE_COMMAND_UUID_BYTES \
+    {0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x52, 0x9C, \
+     0x33, 0x4E, 0x25, 0x7A, 0x03, 0x00, 0x57, 0x7E}
+
+// RESULT：读取或订阅最近一条逻辑命令终态。
+#define WATCH_BLE_RESULT_UUID_BYTES \
+    {0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x52, 0x9C, \
+     0x33, 0x4E, 0x25, 0x7A, 0x04, 0x00, 0x57, 0x7E}
+
+// STATUS：读取或订阅时间与运动状态。
+#define WATCH_BLE_STATUS_UUID_BYTES \
+    {0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x52, 0x9C, \
+     0x33, 0x4E, 0x25, 0x7A, 0x05, 0x00, 0x57, 0x7E}
+
 // 项目属性表中的条目索引，必须与属性表的排列顺序一致。
 // 这些值不是UUID，也不能直接当作注册后的实际ATT句柄使用。
 enum
 {
-    WATCH_BLE_ATT_SERVICE = 0,      // 服务声明条目，声明本服务的UUID。
-    WATCH_BLE_ATT_CHARACTERISTIC,   // 特征声明条目，描述特征属性、值句柄和特征UUID。
-    WATCH_BLE_ATT_VALUE,            // 特征值条目，承载实际业务数据，读写能力由配置决定。
-    WATCH_BLE_ATT_COUNT             // 属性表条目总数，用于数组容量或边界检查，不是有效属性索引。
+    WATCH_BLE_ATT_SERVICE = 0,        // 0：服务声明。
+    WATCH_BLE_ATT_CHARACTERISTIC,     // 1：原探测特征声明。
+    WATCH_BLE_ATT_VALUE,              // 2：原探测特征值。
+
+    WATCH_BLE_ATT_COMMAND_CHAR,       // 3：命令特征声明。
+    WATCH_BLE_ATT_COMMAND_VALUE,      // 4：命令特征值。
+
+    WATCH_BLE_ATT_RESULT_CHAR,        // 5：结果特征声明。
+    WATCH_BLE_ATT_RESULT_VALUE,       // 6：结果特征值。
+    WATCH_BLE_ATT_RESULT_CCCD,        // 7：结果通知订阅配置。
+
+    WATCH_BLE_ATT_STATUS_CHAR,        // 8：状态特征声明。
+    WATCH_BLE_ATT_STATUS_VALUE,       // 9：状态特征值。
+    WATCH_BLE_ATT_STATUS_CCCD,        // 10：状态通知订阅配置。
+
+    WATCH_BLE_ATT_COUNT               // 11：条目总数，不是有效索引。
 };
 
 //定义一个静态结构体数组
@@ -72,6 +100,66 @@ static BLE_GATT_SERVICE_DEFINE_128(g_probe_att_db)
         BLE_GATT_VALUE_PERM_UUID_128 |
         BLE_GATT_VALUE_PERM_RI_ENABLE,
         WATCH_BLE_PROBE_MAX_LEN),
+
+    // COMMAND：只接收普通Write Request。
+    BLE_GATT_CHAR_DECLARE(
+        WATCH_BLE_ATT_COMMAND_CHAR,
+        SERIAL_UUID_16_CHARACTERISTIC,
+        BLE_GATT_PERM_READ_ENABLE),
+
+    BLE_GATT_CHAR_VALUE_DECLARE(
+        WATCH_BLE_ATT_COMMAND_VALUE,
+        WATCH_BLE_COMMAND_UUID_BYTES,
+        BLE_GATT_PERM_WRITE_REQ_ENABLE,
+        BLE_GATT_VALUE_PERM_UUID_128 |
+        BLE_GATT_VALUE_PERM_RI_ENABLE,
+        BLE_PROTOCOL_MAX_FRAME_BYTES),
+
+    // RESULT：支持读取和通知。
+    BLE_GATT_CHAR_DECLARE(
+        WATCH_BLE_ATT_RESULT_CHAR,
+        SERIAL_UUID_16_CHARACTERISTIC,
+        BLE_GATT_PERM_READ_ENABLE),
+
+    BLE_GATT_CHAR_VALUE_DECLARE(
+        WATCH_BLE_ATT_RESULT_VALUE,
+        WATCH_BLE_RESULT_UUID_BYTES,
+        BLE_GATT_PERM_READ_ENABLE |
+        BLE_GATT_PERM_NOTIFY_ENABLE,
+        BLE_GATT_VALUE_PERM_UUID_128 |
+        BLE_GATT_VALUE_PERM_RI_ENABLE,
+        BLE_PROTOCOL_RESULT_BYTES),
+
+    BLE_GATT_DESCRIPTOR_DECLARE(
+        WATCH_BLE_ATT_RESULT_CCCD,
+        SERIAL_UUID_16_CLIENT_CHAR_CFG,
+        BLE_GATT_PERM_READ_ENABLE |
+        BLE_GATT_PERM_WRITE_REQ_ENABLE,
+        BLE_GATT_VALUE_PERM_RI_ENABLE,
+        2),
+
+    // STATUS：支持读取和通知，使用独立CCCD。
+    BLE_GATT_CHAR_DECLARE(
+        WATCH_BLE_ATT_STATUS_CHAR,
+        SERIAL_UUID_16_CHARACTERISTIC,
+        BLE_GATT_PERM_READ_ENABLE),
+
+    BLE_GATT_CHAR_VALUE_DECLARE(
+        WATCH_BLE_ATT_STATUS_VALUE,
+        WATCH_BLE_STATUS_UUID_BYTES,
+        BLE_GATT_PERM_READ_ENABLE |
+        BLE_GATT_PERM_NOTIFY_ENABLE,
+        BLE_GATT_VALUE_PERM_UUID_128 |
+        BLE_GATT_VALUE_PERM_RI_ENABLE,
+        BLE_PROTOCOL_STATUS_BYTES),
+
+    BLE_GATT_DESCRIPTOR_DECLARE(
+        WATCH_BLE_ATT_STATUS_CCCD,
+        SERIAL_UUID_16_CLIENT_CHAR_CFG,
+        BLE_GATT_PERM_READ_ENABLE |
+        BLE_GATT_PERM_WRITE_REQ_ENABLE,
+        BLE_GATT_VALUE_PERM_RI_ENABLE,
+        2),
 };
 
 /*
@@ -81,7 +169,11 @@ static BLE_GATT_SERVICE_DEFINE_128(g_probe_att_db)
 SIBLES_ADVERTISING_CONTEXT_DECLAR(g_watch_advertising);
 
 static uint8_t g_service_uuid[ATT_UUID_128_LEN] =WATCH_BLE_SERVICE_UUID_BYTES;
-
+/*
+ * 仅由当前SDK串行GET处理路径使用,worker不得读写此数组。
+ * SDK在GET返回后，将其内容复制进自己的消息。
+ */
+static uint8_t g_gatt_read_scratch[BLE_PROTOCOL_MAX_FRAME_BYTES];
 /*
  * 固定读取值：格式版本1、任务5、最大写入长度20、保留0。
  * 初始化后不修改；不是写入回显。
@@ -103,6 +195,8 @@ rt_err_t ble_port_start_advertising(watch_ble_error_t *error);
 
 /* 普通线程查询；只复制内部诊断，不访问SDK或等待worker。 */
 rt_err_t ble_port_get_diag(watch_ble_port_diag_t *diag);
+//向SDK提交一份RESULT或STATUS通知
+int ble_port_notify(uint8_t conn_idx,watch_ble_gatt_value_t kind,uint8_t *data,uint16_t length);
 
 // 项目覆盖SDK提供的弱钩子。
 // 此设置影响本固件中使用这套helper的广播上下文。
@@ -125,7 +219,8 @@ static uint8_t ble_port_adv_cb(uint8_t event, void *context,void *data);    //�
 static uint8_t *ble_port_get_cb(uint8_t conn_idx, uint8_t idx,uint16_t *len);//同步提供固定测试特征值
 static uint8_t ble_port_set_cb(uint8_t conn_idx,sibles_set_cbk_t *para);    //适配并受理一次手机测试写入
 static void ble_port_capture_context(watch_ble_callback_kind_t kind);       //记录SDK回调实际上下文
-
+static uint8_t ble_port_set_cccd(uint8_t conn_idx,watch_ble_gatt_value_t kind,
+                                const sibles_set_cbk_t *para);              //解析结果或状态的CCCD写入
 /* 项目自己的事件回调，与SDK广播helper各自按职责注册。 */
 BLE_EVENT_REGISTER(ble_port_event_cb, NULL);
 /* ------------------------------------------------------------ 公开函数 ------------------------------------------------------------ */
@@ -652,6 +747,68 @@ rt_err_t ble_port_get_diag(watch_ble_port_diag_t *diag)
     return RT_EOK;
 }
 
+/*
+ * 简介：将RESULT或STATUS帧提交给SDK通知接口。
+ * 输入：kind只能是RESULT或STATUS，长度必须符合目标固定值。
+ * 返回值：正长度表示SDK接纳，0表示无TX额度，负值表示拒绝。
+ * 说明：仅worker调用，不得持有项目临界区。
+ *       本函数不判断手机是否已经收到数据。
+ */
+int ble_port_notify(uint8_t conn_idx,watch_ble_gatt_value_t kind,uint8_t *data,uint16_t length)
+{
+    sibles_value_t value = {0};
+    uint8_t attribute_idx;
+    uint16_t expected_length;
+
+    if (data == RT_NULL ||
+        conn_idx == WATCH_BLE_INVALID_CONN_IDX)
+    {
+        return -RT_EINVAL;
+    }
+
+    switch (kind)
+    {
+        case WATCH_BLE_GATT_RESULT:
+            attribute_idx = WATCH_BLE_ATT_RESULT_VALUE;
+            expected_length = BLE_PROTOCOL_RESULT_BYTES;
+            break;
+
+        case WATCH_BLE_GATT_STATUS:
+            attribute_idx = WATCH_BLE_ATT_STATUS_VALUE;
+            expected_length = BLE_PROTOCOL_STATUS_BYTES;
+            break;
+
+        default:
+            // CCCD不能作为通知载荷目标。
+            return -RT_EINVAL;
+    }
+
+    if (length != expected_length)
+    {
+        return -RT_EINVAL;
+    }
+
+    if (g_service_handle == RT_NULL)
+    {
+        return -RT_EBUSY;
+    }
+
+    /*
+     * idx是服务内属性表索引；
+     * hdl是SDK返回的服务句柄。
+     * SDK内部负责组合出实际ATT属性句柄。
+     */
+    value.hdl = g_service_handle;
+    value.idx = attribute_idx;
+    value.len = length;
+    value.value = data;
+
+    /*
+     * 当前SDK在调用链中复制载荷到自己的消息。
+     * 返回后，调用者可以复用本次发送缓冲。
+     */
+    return sibles_write_value(conn_idx, &value);
+}
 /* ------------------------------------------------------------ 私有函数 ------------------------------------------------------------ */
 /*
  * 简介：将项目关心的SDK事件转换为内部控制事件。
@@ -939,6 +1096,78 @@ static uint8_t ble_port_adv_cb(uint8_t event, void *context, void *data)
 }
 
 /*
+ * 简介：解析结果或状态的CCCD写入。
+ * 输入：kind必须对应某个CCCD，para只在本调用期间借用。
+ * 返回值：SDK ATT状态。
+ * 说明：不等待worker，不直接发送通知，不进入命令RX队列。
+ */
+static uint8_t ble_port_set_cccd(uint8_t conn_idx, watch_ble_gatt_value_t kind, const sibles_set_cbk_t *para)
+{
+    uint16_t config;
+    rt_err_t result;
+
+    if (para == RT_NULL)
+    {
+        return SIBLES_ATT_ERR_INVALID_PDU;
+    }
+
+    if (kind != WATCH_BLE_GATT_RESULT_CCCD && kind != WATCH_BLE_GATT_STATUS_CCCD)
+    {
+        return SIBLES_ATT_ERR_UNLIKELY_ERR;
+    }
+
+    // 先检查偏移，再检查长度和指针，之后才能读取value。
+    if (para->offset != 0U)
+    {
+        return SIBLES_ATT_ERR_INVALID_OFFSET;
+    }
+
+    if (para->len != 2U)
+    {
+        return SIBLES_ATT_ERR_INVALID_ATTRIBUTE_VAL_LEN;
+    }
+
+    if (para->value == RT_NULL)
+    {
+        return SIBLES_ATT_ERR_INVALID_PDU;
+    }
+
+    // 按小端读取，不把SDK缓冲直接强转为uint16_t指针。
+    config = (uint16_t)((uint16_t)para->value[0] | ((uint16_t)para->value[1] << 8));
+
+    /*
+     * 只支持：
+     * 0x0000：关闭通知；
+     * 0x0001：开启通知。
+     *
+     * 本项目未提供Indicate，拒绝0x0002及其他组合。
+     */
+    if (config != 0x0000U && config != 0x0001U)
+    {
+        return SIBLES_ATT_ERR_REQUEST_NOT_SUPPORTED;
+    }
+
+    result = ble_service_set_subscription(conn_idx, kind, config == 0x0001U);
+
+    switch (result)
+    {
+        case RT_EOK:
+            return SIBLES_ATT_ERR_NO_ERROR;
+
+        case -RT_EINVAL:
+            // 合法配置却被内部接口判为参数错误，不能直接返回RT数值。
+            return SIBLES_ATT_ERR_UNLIKELY_ERR;
+
+        case -RT_EFULL:
+            return SIBLES_ATT_ERR_INSUFF_RESOURCE;
+
+        case -RT_EBUSY:
+        default:
+            return SIBLES_ATT_ERR_UNLIKELY_ERR;
+    }
+}
+
+/*
  * 简介：同步提供固定测试特征值。
  * 输入：conn_idx为SDK连接索引，本任务不使用；
  *       idx为服务内属性索引；
@@ -953,36 +1182,77 @@ static uint8_t *ble_port_get_cb(uint8_t conn_idx, uint8_t idx, uint16_t *len)
     rt_tick_t start = rt_tick_get();
     uint8_t *value = RT_NULL;
 
-    // 当前返回固定测试数据，不按连接区分内容。
-    (void)conn_idx;
+    watch_ble_gatt_value_t kind;
+    uint16_t expected_length;
+    uint16_t copied_length;
 
     ble_port_capture_context(WATCH_BLE_CALLBACK_GET);
 
-    if (len != RT_NULL)
+    if (len == RT_NULL)
     {
-        // 默认不提供数据，避免错误属性沿用旧长度。
-        *len = 0U;
-
-        if (idx == WATCH_BLE_ATT_VALUE)
-        {
-            value = g_probe_read_value;
-            *len = (uint16_t)sizeof(g_probe_read_value);
-        }
+        goto done;
     }
 
-    // 所有路径统一计一次GET，并更新回调最大耗时。
-    ble_service_note_callback(WATCH_BLE_CALLBACK_GET, start);
+    *len = 0U;
+
+    switch (idx)
+    {
+        case WATCH_BLE_ATT_VALUE:
+            // 原任务05固定探测值保持不变。
+            value = g_probe_read_value;
+            *len = (uint16_t)sizeof(g_probe_read_value);
+            goto done;
+
+        case WATCH_BLE_ATT_RESULT_VALUE:
+            kind = WATCH_BLE_GATT_RESULT;
+            expected_length = BLE_PROTOCOL_RESULT_BYTES;
+            break;
+
+        case WATCH_BLE_ATT_STATUS_VALUE:
+            kind = WATCH_BLE_GATT_STATUS;
+            expected_length = BLE_PROTOCOL_STATUS_BYTES;
+            break;
+
+        case WATCH_BLE_ATT_RESULT_CCCD:
+            kind = WATCH_BLE_GATT_RESULT_CCCD;
+            expected_length = 2U;
+            break;
+
+        case WATCH_BLE_ATT_STATUS_CCCD:
+            kind = WATCH_BLE_GATT_STATUS_CCCD;
+            expected_length = 2U;
+            break;
+
+        default:
+            // COMMAND值不可读，其他声明属性由SDK正常属性流程处理。
+            goto done;
+    }
+
+    copied_length = ble_service_copy_gatt_value(conn_idx,kind,g_gatt_read_scratch,
+                                                sizeof(g_gatt_read_scratch));
+
+    /*
+     * 不接受错误长度，避免返回半帧或旧暂存区内容。
+     * 正常服务接口应严格返回目标固定长度。
+     */
+    if (copied_length == expected_length)
+    {
+        value = g_gatt_read_scratch;
+        *len = copied_length;
+    }
+
+done:
+    ble_service_note_callback(WATCH_BLE_CALLBACK_GET,start);
 
     return value;
 }
 
 /*
- * 简介：适配并受理一次手机测试写入。
- * 输入：para及其value由SDK持有，仅在本次回调期间借用。
- * 返回值：SDK定义的ATT状态；NO_ERROR只表示项目已受理。
- * 调用位置：服务绑定后，由SDK属性写入处理路径调用。
- * 说明：不等待worker，不直接发送ATT响应；
- *       不把RT-Thread错误直接转换为uint8_t返回。
+ * 简介：分流CCCD配置、探测写入和V1命令分片。
+ * 输入：para及value只在SDK回调期间借用。
+ * 返回值：SDK ATT状态。
+ * 说明：普通写入成功只表示复制入队，不表示逻辑命令完成。
+ *       CCCD走订阅接口，不增加命令RX的write_calls。
  */
 static uint8_t ble_port_set_cb(uint8_t conn_idx,sibles_set_cbk_t *para)
 {
@@ -991,14 +1261,39 @@ static uint8_t ble_port_set_cb(uint8_t conn_idx,sibles_set_cbk_t *para)
     uint32_t request_id = 0U;
     rt_err_t result;
 
-    // RT_EINVAL无法区分具体非法原因，由适配层提前保存对应ATT状态。
+    uint16_t max_length = WATCH_BLE_PROBE_MAX_LEN;
     uint8_t invalid_status = SIBLES_ATT_ERR_INVALID_PDU;
     uint8_t att_status = SIBLES_ATT_ERR_UNLIKELY_ERR;
 
     ble_port_capture_context(WATCH_BLE_CALLBACK_SET);
+ /*
+     * CCCD先分流，不进入命令队列。
+     * 统一到done登记一次SET耗时。
+     */
+    if (para != RT_NULL)
+    {
+        if (para->idx == WATCH_BLE_ATT_RESULT_CCCD)
+        {
+            att_status = ble_port_set_cccd(conn_idx,
+                        WATCH_BLE_GATT_RESULT_CCCD,
+                        para);
+
+            goto done;
+        }
+
+        if (para->idx == WATCH_BLE_ATT_STATUS_CCCD)
+        {
+            att_status = ble_port_set_cccd(conn_idx,
+                        WATCH_BLE_GATT_STATUS_CCCD,
+                        para);
+
+            goto done;
+        }
+    }
 
     if (para == RT_NULL)
     {
+        // 无法识别目标，沿用原统一非法输入计数路径。
         /*
          * 仍然进入统一受理接口：
          * 增加一次write_calls，并归入invalid拒绝。
@@ -1009,7 +1304,26 @@ static uint8_t ble_port_set_cb(uint8_t conn_idx,sibles_set_cbk_t *para)
     {
         // 只整理临时视图，不在这里长期保存SDK指针。
         input.conn_idx = conn_idx;
-        input.attribute_valid =(para->idx == WATCH_BLE_ATT_VALUE) ? 1U : 0U;
+
+        switch (para->idx)
+        {
+            case WATCH_BLE_ATT_VALUE:
+                input.target = WATCH_BLE_WRITE_TARGET_PROBE;
+                max_length = WATCH_BLE_PROBE_MAX_LEN;
+                break;
+
+            case WATCH_BLE_ATT_COMMAND_VALUE:
+                input.target = WATCH_BLE_WRITE_TARGET_COMMAND;
+                max_length = BLE_PROTOCOL_MAX_FRAME_BYTES;
+                break;
+
+            default:
+                input.target = WATCH_BLE_WRITE_TARGET_INVALID;
+                break;
+        }
+
+        input.attribute_valid =(input.target != WATCH_BLE_WRITE_TARGET_INVALID) ? 1U : 0U;
+
         input.offset = para->offset;
         input.length = para->len;
         input.data = para->value;
@@ -1031,7 +1345,9 @@ static uint8_t ble_port_set_cb(uint8_t conn_idx,sibles_set_cbk_t *para)
             invalid_status = SIBLES_ATT_ERR_INVALID_OFFSET;
         }
         else if (input.length == 0U ||
-                 input.length > WATCH_BLE_PROBE_MAX_LEN)
+            input.length > max_length ||
+            (input.target == WATCH_BLE_WRITE_TARGET_COMMAND &&
+            input.length <= BLE_PROTOCOL_FRAGMENT_HEADER_BYTES))
         {
             invalid_status = SIBLES_ATT_ERR_INVALID_ATTRIBUTE_VAL_LEN;
         }
@@ -1072,7 +1388,8 @@ static uint8_t ble_port_set_cb(uint8_t conn_idx,sibles_set_cbk_t *para)
         break;
     }
 
-    // 这里只登记SET耗时，不重复增加write_calls。
+done:
+    // CCCD与普通写入均统计一次SET软件耗时。
     ble_service_note_callback(WATCH_BLE_CALLBACK_SET, start);
 
     return att_status;

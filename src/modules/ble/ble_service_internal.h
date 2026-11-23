@@ -2,6 +2,8 @@
 #define SMARTWATCH_BLE_SERVICE_INTERNAL_H
 
 #include "ble_types.h"
+#include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,6 +22,18 @@ extern "C" {
     (WATCH_BLE_INIT_TEST_DROP_READY != 1)
 #error "WATCH_BLE_INIT_TEST_DROP_READY must be 0 or 1"
 #endif
+
+/*
+ * 项目内部GATT数据类别。
+ * 不是属性表索引、UUID或实际ATT句柄。
+ */
+typedef enum
+{
+    WATCH_BLE_GATT_RESULT = 0,   // 最近一条逻辑命令结果，固定16字节。
+    WATCH_BLE_GATT_STATUS,       // 时间与运动状态，固定20字节。
+    WATCH_BLE_GATT_RESULT_CCCD,  // 结果通知订阅配置，固定2字节。
+    WATCH_BLE_GATT_STATUS_CCCD   // 状态通知订阅配置，固定2字节。
+} watch_ble_gatt_value_t;
 
 // SDK事件经过适配后形成的项目内部控制事件。
 // 这些枚举值是项目自定义标识，不是SDK事件编号或HCI事件编号。
@@ -78,6 +92,7 @@ typedef enum
 typedef struct
 {
     uint8_t conn_idx;        // 本次写入关联的SDK连接索引，服务还需检查当前连接及代际。
+    watch_ble_write_target_t target; // 适配层根据属性索引识别的写入目标，不根据载荷猜测。
     uint8_t attribute_valid; // 属性目标检查结果：非0表示目标属性符合项目接收要求，不代表数据内容合法。
     uint16_t offset;         // 本次写入在属性值中的字节偏移；若业务不支持偏移写入，应明确拒绝非0值。
     uint16_t length;         // 本次输入数据的字节数，须检查是否符合业务长度和有限容量要求。
@@ -89,10 +104,13 @@ typedef struct
 void ble_service_note_control(const watch_ble_control_event_t *event);
 //非阻塞受理一次测试写入
 rt_err_t ble_service_receive_write( const watch_ble_write_input_t *input, uint32_t *request_id);
-
 //登记回调次数和最大软件耗时。
 void ble_service_note_callback(watch_ble_callback_kind_t kind, rt_tick_t start_tick);
 
+//复制当前连接可读取的GATT值。
+uint16_t ble_service_copy_gatt_value(uint8_t conn_idx,watch_ble_gatt_value_t kind,uint8_t *out,size_t capacity);
+//保存当前连接的通知订阅事实并提醒worker。
+rt_err_t ble_service_set_subscription(uint8_t conn_idx,watch_ble_gatt_value_t kind,bool enabled);
 
 //内部测试与诊断契约
 #define WATCH_BLE_TEST_MAX_PAUSE_S       60U  // 暂停RX消费的最长允许时间，单位秒。

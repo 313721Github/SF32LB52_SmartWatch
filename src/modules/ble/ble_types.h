@@ -60,7 +60,8 @@ typedef enum
     WATCH_BLE_STAGE_SERVICE_REGISTER,   // 注册GATT服务及相关特征，处理注册结果。
     WATCH_BLE_STAGE_ADV_INIT,           // 初始化广播参数、广播数据及相关上下文。
     WATCH_BLE_STAGE_ADV_START,          // 发起广播启动，并处理启动结果。
-    WATCH_BLE_STAGE_PROBE_PROCESS       // 处理项目侧探测业务，定位该处理过程中发生的错误。
+    WATCH_BLE_STAGE_PROBE_PROCESS,      // 处理项目侧探测业务，定位该处理过程中发生的错误。
+    WATCH_BLE_STAGE_COMMAND_PROCESS     // V1命令分片处理。
 } watch_ble_stage_t;
 
 
@@ -87,6 +88,12 @@ typedef enum
     WATCH_BLE_WRITE_DISCARDED    // 请求已被明确丢弃，不再继续执行；丢弃原因应另行记录。
 } watch_ble_write_state_t;
 
+typedef enum
+{
+    WATCH_BLE_WRITE_TARGET_INVALID = 0, // 无效或不支持的写入目标，不能进入探测或命令处理路径。
+    WATCH_BLE_WRITE_TARGET_PROBE,       // 任务05探测特征值，沿用最小测试写入处理，不解析为正式业务命令。
+    WATCH_BLE_WRITE_TARGET_COMMAND      // 任务06命令特征值，载荷按V1分片协议解析并交给重组器。
+} watch_ble_write_target_t;
 
 // worker发布的业务快照。
 // 除query_tick由查询时填写外，其余字段来自同一次一致性发布。
@@ -134,6 +141,7 @@ typedef struct
     uint32_t request_id; // 请求编号，用于关联受理记录和后续执行结果。
     uint32_t conn_epoch; // 接收请求时的连接代际，避免旧请求作用于新连接。
     uint8_t conn_idx;    // 接收请求时的SDK连接索引，应与conn_epoch配合使用。
+    watch_ble_write_target_t target; // 本条写入对应的业务目标，出队后据此分发。
 
     watch_ble_write_state_t state; // 当前处理状态：待完成、成功、失败或丢弃。
     uint16_t length;               // data中的有效字节数，不得超过WATCH_BLE_PROBE_MAX_LEN。
