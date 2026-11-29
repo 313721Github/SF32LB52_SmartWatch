@@ -1,0 +1,20 @@
+import os
+from building import *
+
+cwd = GetCurrentDir()
+
+lfs_dir = os.path.join(
+    os.environ['SIFLI_SDK'],
+    'rtos', 'rtthread', 'components', 'dfs', 'filesystems', 'littlefs',
+)
+
+group = DefineGroup(
+    'watch_config_module',
+    ['config_codec.c', 'config_select.c', 'config_nor.c', 'config_diag_shell.c',
+     'config_ram_bd.c', 'config_store.c', 'config_service.c'],
+    depend=[''],
+    CPPPATH=[cwd],
+    LOCAL_CPPPATH=[lfs_dir],
+    LOCAL_CPPDEFINES=['LFS_CONFIG=lfs_config.h'],
+)
+Return('group')
