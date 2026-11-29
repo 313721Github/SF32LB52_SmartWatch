@@ -2,6 +2,7 @@
 #include "ble_service_internal.h"
 #include "ble_port.h"
 #include "ble_protocol.h"
+#include "ble_task7_trace.h"
 #include "time_service.h"
 #include "motion_service.h"
 #include "ble_task6_test.h"
@@ -818,6 +819,12 @@ void ble_service_note_control(const watch_ble_control_event_t *event)
         * STATUS初始化为暂不可用。
         */
         ble_gatt_reset_locked(g_ble.facts.conn_epoch,g_ble.facts.conn_idx);
+#ifdef RT_USING_FINSH
+        (void)ble_task7_trace_emit((watch_ble_trace_event_t){
+            .kind = WATCH_T7_FACT_UP, .conn_idx = event->conn_idx,
+            .epoch = g_ble.facts.conn_epoch
+        });
+#endif
         /*
          * 不在此打开accept_writes。
          * 服务级准入由服务启动流程管理。
@@ -853,6 +860,12 @@ void ble_service_note_control(const watch_ble_control_event_t *event)
             * 不删除命令pending，由worker继续观察下游结果。
             */
             ble_gatt_reset_locked(0U, WATCH_BLE_INVALID_CONN_IDX);
+#ifdef RT_USING_FINSH
+            (void)ble_task7_trace_emit((watch_ble_trace_event_t){
+                .kind = WATCH_T7_FACT_DOWN, .conn_idx = event->conn_idx,
+                .epoch = g_ble.facts.conn_epoch, .value = event->reason
+            });
+#endif
             /*
              * 保留conn_epoch，不能重连后又从相同初值开始。
              * 不清READY，不关闭服务级accept_writes。
@@ -4860,10 +4873,38 @@ static void ble_gatt_notify_one(ble_gatt_tx_channel_t channel_id,rt_tick_t now)
     else
 #endif
     {
+#ifdef RT_USING_FINSH
+        /* RESULT的帧身份来自发送副本；STATUS也记录以排除响应歧义。 */
+        watch_ble_trace_event_t tx =
+        {
+            .kind = WATCH_T7_TX_BEGIN,
+            .conn_idx = ticket.conn_idx,
+            .epoch = ticket.conn_epoch,
+            .aux = channel_id == BLE_GATT_TX_RESULT ? 1U : 2U,
+            .value = ticket.length
+        };
+
+        if (channel_id == BLE_GATT_TX_RESULT)
+        {
+            tx.request = (uint16_t)((uint16_t)ticket.data[2] |
+                                   ((uint16_t)ticket.data[3] << 8));
+        }
+
+        uint32_t tx_sequence = ble_task7_trace_emit(tx);
+#endif
         result = ble_port_notify(ticket.conn_idx,
                                 kind,
                                 ticket.data,
                                 ticket.length);
+#ifdef RT_USING_FINSH
+        if (tx_sequence != 0U)
+        {
+            tx.kind = WATCH_T7_TX_RETURN;
+            tx.ref = tx_sequence;
+            tx.value = result;
+            (void)ble_task7_trace_emit(tx);
+        }
+#endif
     }
 
     /*

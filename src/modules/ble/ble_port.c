@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "ble_protocol.h"
+#include "ble_task7_trace.h"
 #include "bf0_ble_gap.h"
 #include "bf0_sibles.h"
 #include "bf0_ble_gatt.h"
@@ -868,6 +869,18 @@ static int ble_port_event_cb(uint16_t event_id, uint8_t *data, uint16_t len, uin
         memcpy(event.peer_addr, ind.peer_addr.addr, sizeof(event.peer_addr));
 
         event.role = ind.role;
+#ifdef RT_USING_FINSH
+        watch_ble_trace_event_t gap_up =
+        {
+            .kind = WATCH_T7_GAP_UP,
+            .conn_idx = ind.conn_idx,
+            .value = ind.con_interval,
+            .aux = ind.role,
+            .address_type = ind.peer_addr_type
+        };
+        memcpy(gap_up.address, ind.peer_addr.addr, sizeof(gap_up.address));
+        (void)ble_task7_trace_emit(gap_up);
+#endif
         submit = RT_TRUE;
         break;
     }
@@ -887,9 +900,42 @@ static int ble_port_event_cb(uint16_t event_id, uint8_t *data, uint16_t len, uin
         event.kind = WATCH_BLE_CTRL_DISCONNECTED;
         event.conn_idx = ind.conn_idx;
         event.reason = ind.reason;
+#ifdef RT_USING_FINSH
+        (void)ble_task7_trace_emit((watch_ble_trace_event_t){
+            .kind = WATCH_T7_GAP_DOWN, .conn_idx = ind.conn_idx, .value = ind.reason
+        });
+#endif
         submit = RT_TRUE;
         break;
     }
+
+#ifdef RT_USING_FINSH
+    case SIBLES_REMOTE_CONNECTED_IND:
+    {
+        sibles_remote_connected_ind_t ind;
+        if (data != RT_NULL && len >= sizeof(ind))
+        {
+            memcpy(&ind, data, sizeof(ind));
+            (void)ble_task7_trace_emit((watch_ble_trace_event_t){
+                .kind = WATCH_T7_SIBLES_UP, .conn_idx = ind.conn_idx
+            });
+        }
+        break;
+    }
+    case SIBLES_WRITE_VALUE_RSP:
+    {
+        sibles_write_value_rsp_t rsp;
+        if (data != RT_NULL && len >= sizeof(rsp))
+        {
+            memcpy(&rsp, data, sizeof(rsp));
+            /* 公开事件只有索引和结果，诊断保留未知的请求身份和代际。 */
+            (void)ble_task7_trace_emit((watch_ble_trace_event_t){
+                .kind = WATCH_T7_TX_RESPONSE, .conn_idx = rsp.conn_idx, .value = rsp.result
+            });
+        }
+        break;
+    }
+#endif
 
     case SIBLES_MTU_EXCHANGE_IND:
     {
