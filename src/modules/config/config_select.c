@@ -66,8 +66,11 @@ config_selection_t config_select(const config_record_t *slot_a, const config_rec
 
         if (difference == 0u)
         {
-            // 序号和内容一致时固定选 A，让结果可预测。
-            result.slot = CONFIG_SLOT_ID_A;
+            // 序号和映射值相同时优先选 V1。同版本仍固定选 A。
+            result.slot = (slot_a->schema == CONFIG_SCHEMA_V0 &&
+                           slot_b->schema == CONFIG_SCHEMA_V1)
+                        ? CONFIG_SLOT_ID_B
+                        : CONFIG_SLOT_ID_A;
             result.reason = CONFIG_CHOICE_IDENTICAL;
         }
         else
@@ -99,6 +102,7 @@ config_selection_t config_select(const config_record_t *slot_a, const config_rec
         selected = (result.slot == CONFIG_SLOT_ID_A) ? slot_a : slot_b;
         result.sequence = selected->sequence;
         result.values = selected->values;
+        result.schema = selected->schema;
     }
 
     // 运行值已经选好，再独立决定保存许可。

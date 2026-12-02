@@ -296,8 +296,14 @@ rt_err_t config_nor_lfs_prepare(const struct lfs_config **out)
  */
 rt_err_t config_nor_begin_write(config_nor_write_scope_t scope)
 {
-    // NONE 表示写窗口关闭，只有 INIT 和 COMMIT 能用于开启窗口。
-    if (scope != CONFIG_NOR_WRITE_INIT && scope != CONFIG_NOR_WRITE_COMMIT)
+    bool allowed = scope == CONFIG_NOR_WRITE_INIT ||
+                scope == CONFIG_NOR_WRITE_COMMIT;
+
+    #if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_TEST_NOR_SPACE
+    allowed = allowed || scope == CONFIG_NOR_WRITE_TEST_SPACE;
+    #endif
+
+    if (!allowed)
     {
         return -RT_EINVAL;
     }

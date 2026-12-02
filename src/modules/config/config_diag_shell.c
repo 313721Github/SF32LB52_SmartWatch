@@ -42,6 +42,49 @@ static int cfg_diag(int argc, char **argv)
                    (int)result, (unsigned int)address);
         return result;
     }
+#if WATCH_CONFIG_TEST_ENABLE
+    if (argc >= 2)
+    {
+        config_test_case_t test = CONFIG_TEST_NONE;
+        uint32_t address = 0u;
+        uint32_t id = 0u;
+
+        if (strcmp(argv[1], "ram_space") == 0)
+        {
+            test = CONFIG_TEST_RAM_SPACE;
+        }
+        else if (strcmp(argv[1], "nor_cut_before_open") == 0)
+        {
+            test = CONFIG_TEST_NOR_CUT_BEFORE_OPEN;
+        }
+    #if WATCH_CONFIG_TEST_NOR_SPACE
+        else if (strcmp(argv[1], "nor_space") == 0)
+        {
+            test = CONFIG_TEST_NOR_SPACE;
+        }
+    #endif
+
+        if (test != CONFIG_TEST_NONE)
+        {
+            if (test == CONFIG_TEST_RAM_SPACE)
+            {
+                if (argc != 2)
+                {
+                    return cfg_diag_usage();
+                }
+            }
+            else if (argc != 3 || !cfg_diag_parse_address(argv[2], &address))
+            {
+                return cfg_diag_usage();
+            }
+
+            result = config_service_request_storage_test(test, address, &id);
+            rt_kprintf("[CFG][TEST] %s rc=%d id=%u\n",
+                    argv[1], (int)result, (unsigned int)id);
+            return result;
+        }
+    }
+#endif
 
     if (argc != 2)
     {
@@ -64,6 +107,28 @@ static int cfg_diag(int argc, char **argv)
         return cfg_diag_request_ram_test(argv[1], CONFIG_TEST_RAM_WRITE_FAIL);
     }
 
+    static const struct
+    {
+        const char *name;
+        config_test_case_t test;
+    } compat_commands[] =
+    {
+        { "ram_range",         CONFIG_TEST_RAM_RANGE },
+        { "ram_legacy",        CONFIG_TEST_RAM_LEGACY },
+        { "ram_future_pair",   CONFIG_TEST_RAM_FUTURE_PAIR },
+        { "ram_future_only",   CONFIG_TEST_RAM_FUTURE_ONLY },
+        { "ram_nospc",         CONFIG_TEST_RAM_NOSPC },
+        { "ram_legacy_nospc",  CONFIG_TEST_RAM_LEGACY_NOSPC }
+    };
+
+    for (size_t i = 0u; i < sizeof(compat_commands) / sizeof(compat_commands[0]); ++i)
+    {
+        if (strcmp(argv[1], compat_commands[i].name) == 0)
+        {
+            return cfg_diag_request_ram_test(argv[1], compat_commands[i].test);
+        }
+    }
+
     if (strcmp(argv[1], "test_status") == 0)
     {
         config_test_status_t status;
@@ -82,11 +147,59 @@ static int cfg_diag(int argc, char **argv)
                    (unsigned int)status.test,
                    (unsigned int)status.id,
                    (unsigned int)status.done);
+        if (status.loaded_valid)
+        {
+            rt_kprintf("[CFG][TEST] loaded phase=%u reason=%u a=%u b=%u\n",
+                       (unsigned int)status.loaded_phase,
+                       (unsigned int)status.loaded_reason,
+                       (unsigned int)status.loaded_a_state,
+                       (unsigned int)status.loaded_b_state);
+
+            rt_kprintf("[CFG][TEST] loaded slot=%u valid=%u schema=%u seq=%u\n",
+                       (unsigned int)status.loaded_slot,
+                       (unsigned int)status.loaded_saved_valid,
+                       (unsigned int)status.loaded_schema,
+                       (unsigned int)status.loaded_sequence);
+        }
+
+        if (status.test >= CONFIG_TEST_RAM_RANGE &&
+            status.test <= CONFIG_TEST_RAM_LEGACY_NOSPC)
+        {
+            rt_kprintf("[CFG][TEST] await=%u gen=%u injected=%u raw_b_ok=%u\n",
+                       (unsigned int)status.awaiting_commit,
+                       (unsigned int)status.generation,
+                       (unsigned int)status.nospc_injected,
+                       (unsigned int)status.fixture_b_verified);
+        }
 
         if (status.test == CONFIG_TEST_NONE || !status.done)
         {
             return RT_EOK;
         }
+
+    if (status.test == CONFIG_TEST_RAM_SPACE ||
+        status.test == CONFIG_TEST_NOR_SPACE)
+    {
+        const config_space_test_report_t *space = &status.space;
+
+        rt_kprintf("[CFG][TEST] space rc=%d stage=%u first=%d bytes=%u budget=%u\n",
+                status.rc, (unsigned int)space->first_stage,
+                space->first_error, (unsigned int)space->bytes_written,
+                (unsigned int)space->budget_hit);
+
+        rt_kprintf("[CFG][TEST] close=%d remove=%d stat=%d cleanup=%u/%u\n",
+                space->close_rc, space->remove_rc, space->stat_after_rc,
+                (unsigned int)space->cleanup_verified,
+                (unsigned int)space->cleanup_required);
+
+        rt_kprintf("[CFG][TEST] ab_checked=%u ab_ok=%u blocks=%d/%d prog=%u erase=%u\n",
+                (unsigned int)status.space_ab_checked,
+                (unsigned int)status.space_ab_ok,
+                (int)space->blocks_before, (int)space->blocks_after,
+                (unsigned int)space->prog_calls,
+                (unsigned int)space->erase_calls);
+        return RT_EOK;
+    }
 
         // CRC 和截断的回退盘面由 ram_status 输出。
         // 两个用例在这里报告与请求 id 对应的最终判定。
@@ -279,9 +392,16 @@ static int cfg_diag_usage(void)
     rt_kprintf("       cfg_diag ram_save50 | ram_save60\n");
 
 #if WATCH_CONFIG_TEST_ENABLE
-    // 仅诊断固件显示这两个测试入口。
-    rt_kprintf("       cfg_diag ram_crc | ram_trunc\n");
-    rt_kprintf("       cfg_diag ram_write_fail | test_status\n");
+    // 显示诊断固件支持的测试命令。
+    rt_kprintf("       cfg_diag ram_range | ram_legacy | ram_future_pair\n");
+    rt_kprintf("       cfg_diag ram_future_only | ram_nospc | ram_legacy_nospc\n");
+    rt_kprintf("       cfg_diag ram_space\n");
+    rt_kprintf("       cfg_diag nor_cut_before_open 0x12D90000\n");
+
+#if WATCH_CONFIG_TEST_NOR_SPACE
+    // 只有单独开启 NOR 填充测试时，才显示这条命令。
+    rt_kprintf("       cfg_diag nor_space 0x12D90000\n");
+#endif
 #endif
 
     return -RT_EINVAL;
@@ -395,6 +515,18 @@ static int cfg_diag_status(config_backend_t expected)
     rt_kprintf("[CFG][%s] work dirty=%u committing=%u\n",
                tag, (unsigned int)status.dirty,
                (unsigned int)status.committing);
+    rt_kprintf("[CFG][%s] schema=%u migration=%u pending=%u\n",
+               tag, (unsigned int)status.active_schema,
+               (unsigned int)status.migration_pending,
+               (unsigned int)status.save_pending);
+
+    rt_kprintf("[CFG][%s] merge dedup=%u cancelled=%u\n",
+               tag, (unsigned int)status.save_stats.submit_dedup,
+               (unsigned int)status.save_stats.pending_cancelled);
+
+    rt_kprintf("[CFG][%s] merge taken=%u max_age_ticks=%u\n",
+               tag, (unsigned int)status.save_stats.commit_taken,
+               (unsigned int)status.save_stats.max_pending_age_ticks);
 
     // 分开打印首错和关闭错误，保留失败发生的阶段。
     rt_kprintf("[CFG][%s] commit stage=%u error=%d\n",

@@ -57,6 +57,10 @@
 #define WATCH_BLE_STATUS_UUID_BYTES \
     {0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x52, 0x9C, \
      0x33, 0x4E, 0x25, 0x7A, 0x05, 0x00, 0x57, 0x7E}
+// CONFIG_STATUS：读取或订阅配置状态。
+#define WATCH_BLE_CONFIG_STATUS_UUID_BYTES \
+    {0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x52, 0x9C, \
+     0x33, 0x4E, 0x25, 0x7A, 0x06, 0x00, 0x57, 0x7E}
 
 // 项目属性表中的条目索引，必须与属性表的排列顺序一致。
 // 这些值不是UUID，也不能直接当作注册后的实际ATT句柄使用。
@@ -77,7 +81,9 @@ enum
     WATCH_BLE_ATT_STATUS_VALUE,       // 9：状态特征值。
     WATCH_BLE_ATT_STATUS_CCCD,        // 10：状态通知订阅配置。
 
-    WATCH_BLE_ATT_COUNT               // 11：条目总数，不是有效索引。
+    WATCH_BLE_ATT_CONFIG_STATUS_CHAR,   // 11
+    WATCH_BLE_ATT_CONFIG_STATUS_VALUE,  // 12
+    WATCH_BLE_ATT_COUNT                 // 13
 };
 
 //定义一个静态结构体数组
@@ -161,6 +167,19 @@ static BLE_GATT_SERVICE_DEFINE_128(g_probe_att_db)
         BLE_GATT_PERM_WRITE_REQ_ENABLE,
         BLE_GATT_VALUE_PERM_RI_ENABLE,
         2),
+
+    // CONFIG_STATUS：支持读取和通知，使用独立CCCD
+    BLE_GATT_CHAR_DECLARE(
+        WATCH_BLE_ATT_CONFIG_STATUS_CHAR,
+        SERIAL_UUID_16_CHARACTERISTIC,
+        BLE_GATT_PERM_READ_ENABLE),
+
+    BLE_GATT_CHAR_VALUE_DECLARE(
+        WATCH_BLE_ATT_CONFIG_STATUS_VALUE,
+        WATCH_BLE_CONFIG_STATUS_UUID_BYTES,
+        BLE_GATT_PERM_READ_ENABLE,
+        BLE_GATT_VALUE_PERM_UUID_128 | BLE_GATT_VALUE_PERM_RI_ENABLE,
+        BLE_PROTOCOL_CONFIG_STATUS_BYTES),
 };
 
 /*
@@ -1269,6 +1288,10 @@ static uint8_t *ble_port_get_cb(uint8_t conn_idx, uint8_t idx, uint16_t *len)
             expected_length = 2U;
             break;
 
+        case WATCH_BLE_ATT_CONFIG_STATUS_VALUE:
+            kind = WATCH_BLE_GATT_CONFIG_STATUS;
+            expected_length = BLE_PROTOCOL_CONFIG_STATUS_BYTES;
+            break;
         default:
             // COMMAND值不可读，其他声明属性由SDK正常属性流程处理。
             goto done;

@@ -21,6 +21,65 @@
 #define APP_EVENT_STRESS_POLL_MS    10U
 #define APP_EVENT_RECOVERY_VALUE    0xA1100001U
 
+#ifdef WATCH_APP_CONFIG_ENABLED
+#include "config_codec.h"
+
+#define APP_CFG_POLL_MS             100U  // app 轮询配置快照和计步应用进度的间隔
+#define APP_CFG_BOOT_WAIT_MS       1000U  // 从配置服务启动起等待首份可用结果的最长时间
+#define APP_CFG_MOTION_RESULT_MS   2000U  // 从计步启停请求受理起等待请求终态的最长时间
+#define APP_CFG_MOTION_VERIFY_MS    500U  // 从收到成功终态起等待实际计步状态确认的最长时间
+
+// 启动流程交给 app 的一次性信息，用于记录服务启动结果和计算启动等待期限。
+typedef struct
+{
+    bool ready;                    // 启动交接数据已发布，app 可以领取
+    rt_err_t cfg_start_rc;         // 配置服务启动接口的返回值
+    rt_err_t motion_init_rc;       // 运动服务初始化接口的返回值
+    rt_tick_t cfg_start_tick;      // 配置服务启动等待的起点，单位为系统 tick
+} app_config_boot_t;
+
+// app 线程持有的私有工作上下文，跟踪配置目标和计步启停请求的应用进度。
+typedef struct
+{
+    app_config_snapshot_t view;    // 正在更新的工作快照，由 app 完成后统一发布
+    bool boot_adopted;             // app 已领取启动交接数据
+    bool goal_valid;               // 已从配置恢复目标，或已选定默认目标
+    rt_tick_t cfg_start_tick;      // 从启动交接复制的等待起点
+
+    uint32_t goal_revision;        // 计步目标修订号，首次确定目标或启停值实际变化时递增
+    uint32_t request_revision;     // 当前在途请求受理时对应的目标修订号
+    bool request_enable;           // 当前在途请求受理时冻结的目标，true 表示启用计步
+    rt_tick_t request_tick;        // 请求受理时的 tick，用于判断等待终态是否超时
+    bool timeout_reported;         // 当前请求的终态等待超时是否已经报告
+    bool verify_pending;           // 已收到成功终态，正在等待实际状态确认
+    rt_tick_t verify_tick;         // 进入状态确认阶段时的 tick
+    motion_request_result_t terminal; // 待实况确认的成功终态，仅 verify_pending 时使用
+
+    bool failed_revision_valid;    // failed_revision 是否记录了一次明确失败的目标
+    uint32_t failed_revision;      // 已失败的目标修订号，用于避免轮询时重复提交同一目标
+} app_config_context_t;
+
+static app_config_boot_t g_app_cfg_boot;               // 启动流程发布的一次性交接数据
+static app_config_context_t g_app_cfg;                 // app 线程使用的私有工作状态
+static app_config_snapshot_t g_app_cfg_published;      // 最近一次发布的完整快照，供外部复制
+static bool g_app_cfg_published_valid;                 // 是否已发布首份有效快照
+
+// 发布配置和运动服务的启动结果，以及配置等待的起始 tick。
+static void app_config_boot_publish(rt_err_t cfg_rc, rt_err_t motion_rc, rt_tick_t cfg_start_tick);
+// 执行一轮 app 配置处理，更新目标、推进计步应用并发布快照。
+static void app_config_step(rt_tick_t now);
+// 尝试读取配置服务快照，根据加载结果和启动等待期限确定当前目标。
+static void app_config_update_target(rt_tick_t now);
+// 根据计步目标和在途请求状态，决定是否提交启停请求。
+static void app_motion_step(rt_tick_t now);
+// 查询当前请求的终态，并在成功后回读实际计步状态。
+static void app_motion_check_result(rt_tick_t now);
+// 发布本轮完整的应用层状态，供 UI 和 BLE 按值读取。
+static void app_config_publish(rt_tick_t now);
+// 消费设置编辑事件，并记录配置服务的接纳结果。
+static void app_handle_settings_edit(const app_event_t *event);
+#endif
+
 static rt_mq_t g_event_queue=RT_NULL;
 static rt_thread_t g_app_thread=RT_NULL;
 
@@ -40,6 +99,9 @@ static rt_bool_t g_ui_available = RT_FALSE;                         //ui模块�
 
 rt_err_t app_main_init(void);
 rt_err_t app_event_post(const app_event_t *event);
+rt_err_t app_config_get_snapshot(app_config_snapshot_t *out);
+// 由 UI 线程调用，返回本次设置动作的队列投递结果。
+rt_err_t app_settings_post_edit(config_edit_action_t action);
 static rt_err_t app_ui_event_handler(ui_runtime_event_t event,ui_failure_stage_t stage,rt_err_t error,void *user_data);//ui层回调
 static rt_err_t app_button_event_handler(const button_event_t *button_event,void *user_data);//应用层按键回调
 static void app_thread_entry(void *parameter);          //g_app_thread线程入口,接收mq
@@ -60,15 +122,22 @@ static int app_stats(void);
 static int task11_resources(void);
 static int app_event_flood(void);
 
-//初始化
+/*
+ * 简介：启动应用核心和各业务服务，向 app 线程发布配置启动交接。
+ * 输入：无。
+ * 返回值：应用核心已启动时返回 RT_EOK，队列或 app 线程启动失败时返回错误。
+ * 说明：配置、运动、UI、传感器等服务启动失败时记录错误并继续降级运行。
+ *       启用配置协调时，由 app 线程根据配置目标提交计步启停。
+ */
 rt_err_t app_main_init(void)
 {
     rt_err_t result;
-    uint32_t motion_start_request_id = 0U;
     rt_err_t motion_result;
-
-#ifdef BSP_BLE_SIBLES
-    rt_err_t ble_result;
+#ifdef WATCH_APP_CONFIG_ENABLED
+    rt_err_t cfg_start_rc;
+    rt_tick_t cfg_start_tick;
+#else
+    uint32_t motion_start_request_id = 0U;
 #endif
 
     if (g_app_initialized == RT_TRUE)
@@ -87,11 +156,9 @@ rt_err_t app_main_init(void)
      * 1. 先创建队列。
      * 每条消息大小为sizeof(app_event_t)，最多存放APP_EVENT_QUEUE_DEPTH条消息。
      */
-    g_event_queue=rt_mq_create(
-        "app_evt",
-        sizeof(app_event_t),
-        APP_EVENT_QUEUE_DEPTH,
-        RT_IPC_FLAG_FIFO);
+    g_event_queue=rt_mq_create("app_evt",sizeof(app_event_t),
+                                APP_EVENT_QUEUE_DEPTH,
+                                RT_IPC_FLAG_FIFO);
     if(g_event_queue==RT_NULL)
     {
         rt_kprintf("[APP][INIT][ERROR] event queue create failed\n");
@@ -117,14 +184,12 @@ rt_err_t app_main_init(void)
      * 3. 创建应用线程。
      * 队列必须在线程和按键初始化之前创建。
      */
-    g_app_thread=rt_thread_create(
-        "app",
-        app_thread_entry,
-        RT_NULL,
-        APP_THREAD_STACK_SIZE,
-        APP_THREAD_PRIORITY,
-        APP_THREAD_TIMESLICE
-    );
+    g_app_thread=rt_thread_create("app",app_thread_entry,
+                                        RT_NULL,
+                                        APP_THREAD_STACK_SIZE,
+                                        APP_THREAD_PRIORITY,
+                                        APP_THREAD_TIMESLICE
+                                    );
     if (g_app_thread == RT_NULL)
     {
         rt_kprintf("[APP][INIT][ERROR] app thread create failed\n");
@@ -158,8 +223,7 @@ rt_err_t app_main_init(void)
     if (result != RT_EOK)
     {
         g_button_available=RT_FALSE;
-        rt_kprintf("[APP][INIT][WARN] button handler register failed: %d\n",
-                result);
+        rt_kprintf("[APP][INIT][WARN] button handler register failed: %d\n", result);
     }
     else
     {
@@ -199,15 +263,36 @@ rt_err_t app_main_init(void)
         rt_kprintf("[APP][TIME][WARN] service start failed: %d\n",
                 (int)result);
     }
+
+#ifdef WATCH_APP_CONFIG_ENABLED
+    /*
+     * 从调用配置启动接口之前开始计时。
+     * RT_EOK 表示配置 worker 启动请求成功，挂载和 A/B 读取结果随后发布。
+     */
+    cfg_start_tick = rt_tick_get();
+
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_TEST_RAM_BOOT
+    cfg_start_rc = config_service_start_ram();
+#else
+    cfg_start_rc = config_service_start_nor();
+#endif
+
+    if (cfg_start_rc != RT_EOK)
+    {
+        rt_kprintf("[APP][CFG][WARN] worker start failed: %d\n",
+                   (int)cfg_start_rc);
+    }
+#endif
+
     //ui模块初始化
-    app_event_t ui_event;
-    rt_err_t post_result;
     g_ui_available = RT_FALSE;
 
     result = ui_runtime_register_handler(app_ui_event_handler,RT_NULL);
 
     if (result != RT_EOK)
     {
+        app_event_t ui_event;
+        rt_err_t post_result;
         /*
         * TODO：
         * 打印注册失败。
@@ -249,30 +334,36 @@ rt_err_t app_main_init(void)
     */
     motion_result = motion_service_init();
 
+    if (motion_result != RT_EOK)
+    {
+        rt_kprintf("[APP][MOTION][WARN] init failed: %d\n",
+                   (int)motion_result);
+    }
+
+#ifdef WATCH_APP_CONFIG_ENABLED
+    /*
+     * 启动交接发布点。此时两个服务调用都已有返回值。
+     * app 领取后按恢复值、默认值或超时默认值决定计步启停。
+     */
+    app_config_boot_publish(cfg_start_rc, motion_result, cfg_start_tick);
+#else
+    // 未启用配置协调的板型沿用原来的开机计步启动行为。
     if (motion_result == RT_EOK)
     {
-        motion_result = motion_service_request_start(&motion_start_request_id);
-
-        if (motion_result != RT_EOK)
+        result = motion_service_request_start(&motion_start_request_id);
+        if (result != RT_EOK)
         {
             rt_kprintf("[APP][MOTION][WARN] start request rejected: %d\n",
-                    (int)motion_result);
+                       (int)result);
         }
         else
         {
-            /*
-            * 这里只报告受理，不能打印“计步启动完成”。
-            * worker稍后执行并按ID保存结果。
-            */
+            // 这里只确认请求入队，执行结果由运动 worker 发布。
             rt_kprintf("[APP][MOTION] start accepted id=%lu\n",
-                    (unsigned long)motion_start_request_id);
+                       (unsigned long)motion_start_request_id);
         }
     }
-    else
-    {
-        rt_kprintf("[APP][MOTION][WARN] init failed: %d\n",
-                (int)motion_result);
-    }
+#endif
 
     /*
      * 启动统一sensor服务。
@@ -310,13 +401,13 @@ rt_err_t app_main_init(void)
      * RT_EOK只表示项目资源与worker建立，不表示栈READY或广播成功。
      * BLE失败属于降级，不破坏现有输入、UI、时间和运动业务。
      */
-    ble_result = ble_service_init();
+    result = ble_service_init();
 
-    if (ble_result != RT_EOK)
+    if (result != RT_EOK)
     {
         rt_kprintf("[APP][BLE][WARN] init failed: %d, "
                    "local services remain available\n",
-                   (int)ble_result);
+                   (int)result);
     }
     else
     {
@@ -497,6 +588,34 @@ rt_err_t app_event_post(const app_event_t *event)
 
 }
 
+/*
+ * 简介：把一条设置编辑动作投递给 app 线程。
+ * 输入：action 为有效的配置编辑动作。
+ * 返回值：RT_EOK 表示已入队，参数错误或队列拒绝返回对应错误。
+ *         未启用配置协调的板型返回 -RT_ENOSYS。
+ * 说明：由 UI 线程调用。队列复制动作编号，配置接纳结果稍后发布。
+ */
+rt_err_t app_settings_post_edit(config_edit_action_t action)
+{
+#ifdef WATCH_APP_CONFIG_ENABLED
+    app_event_t event = {0};
+
+    if (action <= CONFIG_EDIT_NONE || action >= CONFIG_EDIT_COUNT)
+    {
+        return -RT_EINVAL;
+    }
+
+    event.type = APP_EVENT_SETTINGS_EDIT;
+    event.source = APP_EVENT_SOURCE_UI;
+    event.tick = rt_tick_get();
+    event.value = (rt_uint32_t)action;
+
+    return app_event_post(&event);
+#else
+    (void)action;
+    return -RT_ENOSYS;
+#endif
+}
 
 //g_app_thread线程入口,接收mq
 static void app_thread_entry(void *parameter)
@@ -504,19 +623,44 @@ static void app_thread_entry(void *parameter)
     app_event_t event;
     rt_err_t result;
 
+#ifdef WATCH_APP_CONFIG_ENABLED
+    const rt_tick_t poll_ticks = rt_tick_from_millisecond(APP_CFG_POLL_MS);
+
+    // 让首次循环立即检查启动交接。无符号 tick 减法支持回绕。
+    rt_tick_t last_poll_tick = (rt_tick_t)(rt_tick_get() - poll_ticks);
+#endif
+
     (void)parameter;
 
     rt_kprintf("[APP][THREAD] started\n");
 
     while (1)
     {
+        rt_int32_t wait_ticks = RT_WAITING_FOREVER;
+
+#ifdef WATCH_APP_CONFIG_ENABLED
+        rt_tick_t now = rt_tick_get();
+        rt_tick_t elapsed = (rt_tick_t)(now - last_poll_tick);
+
+        // 无论上次因事件还是超时返回，都先检查配置轮询是否到期。
+        if (elapsed >= poll_ticks)
+        {
+            last_poll_tick = now;
+            app_config_step(now);
+
+            // 将本轮协调用掉的时间计入间隔，重新计算队列等待时间。
+            now = rt_tick_get();
+            elapsed = (rt_tick_t)(now - last_poll_tick);
+        }
+
+        // 若协调已用完整个周期，先非阻塞取一次消息，再回到循环顶部。
+        wait_ticks = (elapsed < poll_ticks)
+                   ? (rt_int32_t)(poll_ticks - elapsed)
+                   : 0;
+#endif
         /* code */
-        result=rt_mq_recv(
-            g_event_queue,
-            &event,
-            sizeof(event),
-            RT_WAITING_FOREVER
-        );
+        result = rt_mq_recv(g_event_queue, &event, sizeof(event), wait_ticks);
+
         if(result==RT_EOK)
         {
             app_record_consumed();
@@ -529,7 +673,7 @@ static void app_thread_entry(void *parameter)
            (unsigned int)event.value);
             app_handle_event(&event);
         }
-        else
+        else if (result != -RT_ETIMEOUT)
         {
             rt_kprintf("[APP][QUEUE][ERROR] receive failed: %d\n",
                        result);
@@ -700,7 +844,11 @@ static void app_handle_event(const app_event_t *event)
             }
            }
             break;
-
+#ifdef WATCH_APP_CONFIG_ENABLED
+        case APP_EVENT_SETTINGS_EDIT:
+            app_handle_settings_edit(event);
+            break;
+#endif
         default:
             /* DOWN和UP现阶段可以只记录，不产生业务动作 */
             break;
@@ -1464,6 +1612,578 @@ static void app_record_consumed(void)
 
     rt_hw_interrupt_enable(level);
 }
+
+
+
+/*
+ * 简介：复制最近发布的应用配置及计步应用状态。
+ * 输入：out 为调用者提供的非空可写缓冲，仅在本次调用使用。
+ * 返回值：成功 RT_EOK，尚未发布 -RT_EBUSY，参数错误 -RT_EINVAL，
+ *         当前板型未接入配置协调时返回 -RT_ENOSYS。
+ * 说明：应用线程发布，读取方在短临界区复制，随后独立处理副本。
+ */
+rt_err_t app_config_get_snapshot(app_config_snapshot_t *out)
+{
+    if (out == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+
+#ifdef WATCH_APP_CONFIG_ENABLED
+    rt_err_t rc = -RT_EBUSY;
+
+    rt_enter_critical();
+
+    // 有效标志和整份快照在同一临界区内读取。
+    if (g_app_cfg_published_valid)
+    {
+        *out = g_app_cfg_published;
+        rc = RT_EOK;
+    }
+
+    rt_exit_critical();
+    return rc;
+#else
+    return -RT_ENOSYS;
+#endif
+}
+
+#ifdef WATCH_APP_CONFIG_ENABLED
+/*
+ * 简介：读取配置服务快照，确定 app 当前采用的配置目标。
+ * 输入：now 为本轮 app 处理使用的 RT-Thread 单调 tick。
+ * 返回值：无。结果写入 app 线程独占的 g_app_cfg.view。
+ * 说明：取锁使用零等待。启动等待达到 1000 ms 时先采用默认值，
+ *       后续仍轮询并接纳迟到的配置结果。计步目标首次确定或实际变化时，
+ *       递增 goal_revision，供计步请求处理识别目标变化。
+ */
+static void app_config_update_target(rt_tick_t now)
+{
+    app_config_snapshot_t *view = &g_app_cfg.view;
+    config_service_status_t cfg;
+    config_values_t target;
+    app_config_source_t source = APP_CFG_SOURCE_WAIT;
+    bool have_target = false;
+
+    // 等 app 领取启动交接后，再使用启动返回值和计时起点。
+    if (!g_app_cfg.boot_adopted)
+    {
+        return;
+    }
+
+    // 锁忙立即返回。只有取快照成功时才读取 cfg 的内容。
+    view->cfg_snapshot_rc = config_service_try_get_status(&cfg);
+    if (view->cfg_snapshot_rc == RT_EOK)
+    {
+        // 复制加载、保存和提交状态，供 UI 和 BLE 诊断读取。
+        view->cfg_phase = cfg.phase;
+        view->load_reason = cfg.load_reason;
+        view->saved = cfg.saved;
+        view->saved_valid = cfg.saved_valid;
+        view->dirty = cfg.dirty;
+        view->committing = cfg.committing;
+        view->save_pending = cfg.save_pending;
+        view->desired_generation = cfg.desired_generation;
+        view->result_generation = cfg.result_generation;
+        view->active_sequence = cfg.active_sequence;
+        view->load_error = cfg.load_error;
+        view->save_stage = cfg.last_commit.stage;
+        view->save_error = cfg.last_commit.error;
+
+        switch (cfg.phase)
+        {
+        case CONFIG_SERVICE_READY:
+        case CONFIG_SERVICE_READ_ONLY:
+        case CONFIG_SERVICE_NEEDS_INIT:
+        case CONFIG_SERVICE_FAULT:
+            /*
+             * 这些阶段的 desired 已由配置服务确定。
+             * 启动加载失败时它可以是默认值。保存失败时它仍可能是
+             * 之前已接纳的 RAM 目标，继续采用它可保留本地设置。
+             */
+            target = cfg.desired;
+            have_target = true;
+
+            if (cfg.saved_valid && config_values_equal(&target, &cfg.saved))
+            {
+                source = APP_CFG_SOURCE_SAVED;
+            }
+            else if (cfg.saved_valid || cfg.dirty || cfg.committing)
+            {
+                source = APP_CFG_SOURCE_RAM_TARGET;
+            }
+            else
+            {
+                source = APP_CFG_SOURCE_DEFAULT;
+            }
+            break;
+
+        default:
+            // STOPPED 或 STARTING 时继续使用已有目标，或等待首次加载。
+            break;
+        }
+    }
+
+    if (!have_target)
+    {
+        // 已有可用目标时，遇到暂时锁忙或服务仍在加载就沿用它。
+        if (g_app_cfg.goal_valid)
+        {
+            return;
+        }
+
+        if (view->cfg_start_rc != RT_EOK)
+        {
+            // worker 启动直接失败，本轮即可采用安全默认值。
+            source = APP_CFG_SOURCE_DEFAULT;
+        }
+        else
+        {
+            const rt_tick_t wait_ticks = rt_tick_from_millisecond(APP_CFG_BOOT_WAIT_MS);
+            const rt_tick_t elapsed = (rt_tick_t)(now - g_app_cfg.cfg_start_tick);
+            const rt_tick_t tick_max = (rt_tick_t)-1;
+
+            /*
+             * 无符号差值支持 tick 回绕。若 now 恰好采在启动交接前，
+             * 差值会落到后半圈，本轮继续等待。
+             */
+            if (elapsed > tick_max / 2u || elapsed < wait_ticks)
+            {
+                return;
+            }
+
+            source = APP_CFG_SOURCE_TIMEOUT;
+        }
+
+        target = config_values_defaults();
+    }
+
+    // 先比较旧目标，再覆盖 view。来源和亮度变化无需重投计步请求。
+    if (!g_app_cfg.goal_valid ||
+        view->target.motion_enabled != target.motion_enabled)
+    {
+        ++g_app_cfg.goal_revision;
+    }
+
+    view->target = target;
+    view->source = source;
+    g_app_cfg.goal_valid = true;
+}
+
+/*
+ * 简介：发布一次启动结果，允许 app 线程开始协调本地配置。
+ * 输入：cfg_rc 和 motion_rc 是服务启动返回值；cfg_start_tick 是配置启动起点。
+ * 返回值：无。
+ * 说明：由主启动路径调用一次，临界区只发布交接字段，ready 最后写入。
+ */
+static void app_config_boot_publish(rt_err_t cfg_rc, rt_err_t motion_rc, rt_tick_t cfg_start_tick)
+{
+    rt_enter_critical();
+
+    // 先写入完整的启动交接数据。
+    g_app_cfg_boot.cfg_start_rc = cfg_rc;
+    g_app_cfg_boot.motion_init_rc = motion_rc;
+    g_app_cfg_boot.cfg_start_tick = cfg_start_tick;
+
+    // 最后标记可领取。即使某个服务启动失败，也要把结果交给 app。
+    g_app_cfg_boot.ready = true;
+
+    rt_exit_critical();
+}
+
+/*
+ * 简介：发布应用线程已经组装好的配置与运动状态。
+ * 输入：now 为本次发布的单调系统 tick。
+ * 返回值：无。
+ * 说明：仅 app 线程调用。先更新工作快照的时间，
+ *       再在短临界区内发布整份快照和有效标志。
+ */
+static void app_config_publish(rt_tick_t now)
+{
+    // view 由 app 线程独占，可以在临界区外更新发布时间。
+    g_app_cfg.view.published_tick = now;
+
+    rt_enter_critical();
+
+    // 发布同一轮处理完成的状态，最后标记快照可读。
+    g_app_cfg_published = g_app_cfg.view;
+    g_app_cfg_published_valid = true;
+
+    rt_exit_critical();
+}
+
+
+/*
+ * 简介：根据最新计步目标和运动服务实况，按需提交一次启停请求。
+ * 输入：now 为本轮 app 处理使用的 RT-Thread 单调 tick。
+ * 返回值：无。请求受理结果和应用状态写入 g_app_cfg.view。
+ * 说明：仅 app 线程调用。同一时间只跟踪一条启停请求。
+ *       受理时冻结请求目标和修订号，后续由 app_motion_check_result()
+ *       查询终态并确认实际状态。
+ */
+static void app_motion_step(rt_tick_t now)
+{
+    app_config_snapshot_t *view = &g_app_cfg.view;
+    motion_snapshot_t snapshot;
+    motion_service_state_t expected_state;
+    uint32_t request_id = 0U;
+    bool enable;
+    rt_err_t rc;
+
+    if (!g_app_cfg.goal_valid)
+    {
+        view->motion_apply_state = APP_MOTION_WAIT_CONFIG;
+        return;
+    }
+
+    /*
+     * 已有请求等待终态，或成功终态仍在等待实况确认。
+     * 即使配置目标已变化，也先保留原请求的 ID、修订号和启停值。
+     * 在途期间的应用状态由 app_motion_check_result() 推进。
+     */
+    if (view->motion_request_id != 0U || g_app_cfg.verify_pending)
+    {
+        return;
+    }
+
+    if (view->motion_init_rc != RT_EOK)
+    {
+        view->motion_state_valid = false;
+        view->motion_apply_state = APP_MOTION_FAILED;
+        view->motion_apply_rc = view->motion_init_rc;
+        return;
+    }
+
+    /*
+     * 读取运动 worker 发布的状态。现有接口有约 5 ms 的取锁上限。
+     * 只有本轮读回成功，才使用 snapshot.state 判断是否需要提交。
+     */
+    rc = motion_service_get_snapshot(&snapshot);
+    view->motion_state_valid = (rc == RT_EOK);
+    if (view->motion_state_valid)
+    {
+        view->motion_state = snapshot.state;
+    }
+
+    /*
+     * 当前修订已经失败，保留该次应用结果，避免每轮重复投递。
+     * 仍更新实况字段，方便诊断。目标翻转并产生新修订后可重新评估。
+     */
+    if (g_app_cfg.failed_revision_valid &&
+        g_app_cfg.failed_revision == g_app_cfg.goal_revision)
+    {
+        return;
+    }
+
+    if (rc != RT_EOK)
+    {
+        view->motion_apply_state = APP_MOTION_WAIT_SERVICE;
+        view->motion_apply_rc = rc;
+        return;
+    }
+
+    if (snapshot.state == MOTION_SERVICE_FAULT)
+    {
+        view->motion_apply_state = APP_MOTION_FAILED;
+        view->motion_apply_rc = -RT_ERROR;
+        return;
+    }
+
+    if (snapshot.state != MOTION_SERVICE_RUNNING &&
+        snapshot.state != MOTION_SERVICE_STOPPED)
+    {
+        // 例如状态还是 BOOT，等 worker 发布可用的运行状态。
+        view->motion_apply_state = APP_MOTION_WAIT_SERVICE;
+        view->motion_apply_rc = RT_EOK;
+        return;
+    }
+
+    enable = (view->target.motion_enabled != 0U);
+    expected_state = enable ? MOTION_SERVICE_RUNNING : MOTION_SERVICE_STOPPED;
+
+    if (snapshot.state == expected_state)
+    {
+        // 实际状态已经满足最新目标，直接确认应用成功。
+        view->motion_apply_state = APP_MOTION_APPLIED;
+        view->motion_apply_rc = RT_EOK;
+        return;
+    }
+
+    // 只有 STOPPED→启用或 RUNNING→停用才需要提交控制请求。
+    rc = enable ? motion_service_request_start(&request_id)
+                : motion_service_request_stop(&request_id);
+    view->motion_apply_rc = rc;
+
+    if (rc != RT_EOK)
+    {
+        // 本次投递被拒绝。记录对应修订，防止轮询重复提交同一目标。
+        g_app_cfg.failed_revision = g_app_cfg.goal_revision;
+        g_app_cfg.failed_revision_valid = true;
+        view->motion_apply_state = APP_MOTION_FAILED;
+        return;
+    }
+
+    // RT_EOK 表示请求已入队。保存本次请求的身份和受理时对应的目标。
+    g_app_cfg.request_revision = g_app_cfg.goal_revision;
+    g_app_cfg.request_enable = enable;
+    g_app_cfg.request_tick = now;
+    g_app_cfg.timeout_reported = false;
+    view->motion_request_id = request_id;
+    view->motion_apply_state = APP_MOTION_PENDING;
+}
+
+/*
+ * 简介：按请求 ID 跟踪计步启停终态，成功后读回运动服务实况。
+ * 输入：now 为本轮 app 处理使用的 RT-Thread 单调 tick。
+ * 返回值：无。更新请求跟踪字段和 app 工作快照。
+ * 说明：仅 app 线程调用。等待终态超时后保留在途 ID。
+ *       旧修订的请求结束后，由 app_motion_step() 处理最新目标。
+ */
+static void app_motion_check_result(rt_tick_t now)
+{
+    app_config_snapshot_t *view = &g_app_cfg.view;
+    motion_request_result_t result;
+    motion_snapshot_t snapshot;
+    motion_service_state_t expected_state;
+    app_motion_apply_state_t outcome = APP_MOTION_UNCONFIRMED;
+    rt_err_t outcome_rc = -RT_ETIMEOUT;
+    rt_err_t rc;
+    const bool current_revision = (g_app_cfg.request_revision == g_app_cfg.goal_revision);
+
+    if (view->motion_request_id == 0U)
+    {
+        return;
+    }
+
+    /*
+    * 旧请求继续占用在途位置，等待原 ID 返回终态。
+    * 当前目标先显示等待协调，并清除上一轮留下的旧请求错误。
+    */
+    if (!current_revision)
+    {
+        view->motion_apply_state = APP_MOTION_WAIT_SERVICE;
+        view->motion_apply_rc = RT_EOK;
+    }
+
+    if (!g_app_cfg.verify_pending)
+    {
+        rc = motion_service_get_result(view->motion_request_id, &result);
+
+        if (rc == -RT_EEMPTY)
+        {
+            /*
+             * 该 ID 已经受理过，且运动服务只回收已完成的结果槽。
+             * 如果结果已被回收，可以结束跟踪，但无法确认执行结果。
+             */
+            outcome_rc = rc;
+            goto finish;
+        }
+
+        if (rc != RT_EOK ||
+            (result.state != MOTION_RESULT_OK &&
+             result.state != MOTION_RESULT_FAILED))
+        {
+            /*
+             * 查询暂时失败，或请求仍处于 PENDING/RUNNING。
+             * 2000 ms 到期只报告一次，保留 ID 以接收迟到的终态。
+             */
+            if (!g_app_cfg.timeout_reported &&
+                (rt_tick_t)(now - g_app_cfg.request_tick) >=
+                    rt_tick_from_millisecond(APP_CFG_MOTION_RESULT_MS))
+            {
+                // 到期标记属于这条在途请求，保留原 ID 继续查询。
+                g_app_cfg.timeout_reported = true;
+
+                // 只有该请求仍对应当前目标，才在应用快照中显示超时。
+                if (current_revision)
+                {
+                    view->motion_apply_state = APP_MOTION_UNCONFIRMED;
+                    view->motion_apply_rc = -RT_ETIMEOUT;
+                }
+            }
+            return;
+        }
+
+        if (result.state == MOTION_RESULT_FAILED)
+        {
+            outcome = APP_MOTION_FAILED;
+            outcome_rc = (rt_err_t)result.error;
+            goto finish;
+        }
+
+        /*
+         * 已收到成功终态。保存该请求的会话和运行代际，
+         * 从本轮开始计算独立的 500 ms 实况确认期限。
+         */
+        g_app_cfg.terminal = result;
+        g_app_cfg.verify_pending = true;
+        g_app_cfg.verify_tick = now;
+        view->motion_apply_state = APP_MOTION_VERIFY;
+        view->motion_apply_rc = RT_EOK;
+    }
+
+    if (!current_revision)
+    {
+        /*
+         * 旧请求已收到终态，目标在等待期间发生了变化。
+         * 释放旧 ID，下一轮由 app_motion_step() 按最新目标判断
+         */
+        goto finish;
+    }
+
+    if ((rt_tick_t)(now - g_app_cfg.verify_tick) >=
+        rt_tick_from_millisecond(APP_CFG_MOTION_VERIFY_MS))
+    {
+        // 期限内未确认实况，按 UNCONFIRMED 收尾。
+        goto finish;
+    }
+
+    // 用请求受理时冻结的启停值，核对这一条请求对应的实际状态。
+    expected_state = g_app_cfg.request_enable ? MOTION_SERVICE_RUNNING
+                                              : MOTION_SERVICE_STOPPED;
+    rc = motion_service_get_snapshot(&snapshot);
+    view->motion_state_valid = (rc == RT_EOK);
+
+    if (view->motion_state_valid)
+    {
+        view->motion_state = snapshot.state;
+
+        // 状态、会话和运行代际都匹配，才确认本请求的目标已应用。
+        if (snapshot.state == expected_state &&
+            snapshot.session_id == g_app_cfg.terminal.session_id &&
+            snapshot.run_generation == g_app_cfg.terminal.run_generation)
+        {
+            outcome = APP_MOTION_APPLIED;
+            outcome_rc = RT_EOK;
+            goto finish;
+        }
+    }
+
+    // 快照暂时不可用或尚未匹配，下一轮继续确认。
+    return;
+
+finish:
+    view->motion_request_id = 0U;
+    g_app_cfg.verify_pending = false;
+    g_app_cfg.timeout_reported = false;
+
+    if (!current_revision)
+    {
+        // 旧请求的成功、失败或结果缺失都不写到最新目标上。
+        view->motion_apply_state = APP_MOTION_WAIT_SERVICE;
+        view->motion_apply_rc = RT_EOK;
+        return;
+    }
+
+    view->motion_apply_state = outcome;
+    view->motion_apply_rc = outcome_rc;
+
+    if (outcome != APP_MOTION_APPLIED)
+    {
+        // 保留失败或未确认结果，防止 app_motion_step() 立即重投同一修订。
+        g_app_cfg.failed_revision = g_app_cfg.request_revision;
+        g_app_cfg.failed_revision_valid = true;
+    }
+}
+
+/*
+ * 简介：消费设置编辑事件，并记录配置服务是否接纳。
+ * 输入：event 为 app 正在消费的事件，处理器只在调用期间借用。
+ * 返回值：无。结果写入 app 线程持有的工作快照。
+ * 说明：先检查原始动作编号，再转为枚举。由下一轮 app_config_step()
+ *       更新配置目标和业务状态后统一发布快照。
+ */
+static void app_handle_settings_edit(const app_event_t *event)
+{
+    app_config_snapshot_t *view = &g_app_cfg.view;
+    rt_err_t rc = -RT_EINVAL;
+
+    if (event == RT_NULL || event->type != APP_EVENT_SETTINGS_EDIT)
+    {
+        return;
+    }
+
+    // 每消费一条编辑事件，最终计入 accepted 或 rejected。
+    ++view->edit_seen;
+
+    // value 是原始 32 位载荷。通过来源和范围检查后才转换枚举。
+    if (event->source == APP_EVENT_SOURCE_UI &&
+        event->value > (rt_uint32_t)CONFIG_EDIT_NONE &&
+        event->value < (rt_uint32_t)CONFIG_EDIT_COUNT)
+    {
+        /*
+         * 服务在同一把锁下基于最新目标应用动作。
+         * 当前快照已有 desired_generation，本轮无需单独保存返回代际。
+         */
+        rc = config_service_submit_edit((config_edit_action_t)event->value,RT_NULL);
+    }
+
+    view->last_edit_rc = rc;
+    if (rc == RT_EOK)
+    {
+        ++view->edit_accepted;
+    }
+    else
+    {
+        ++view->edit_rejected;
+    }
+
+    // 工作快照随下一轮配置协调统一发布。
+}
+
+/*
+ * 简介：执行一轮应用配置与计步状态协调。
+ * 输入：now 为本轮 app 处理使用的 RT-Thread 单调 tick。
+ * 返回值：无。完成本轮处理后发布一份应用层快照。
+ * 说明：仅 app 线程调用。首次等待并领取启动交接，
+ *       后续各轮继续处理配置和计步请求。临界区只用于复制交接数据。
+ */
+static void app_config_step(rt_tick_t now)
+{
+    if (!g_app_cfg.boot_adopted)
+    {
+        app_config_boot_t boot;
+
+        // 与启动发布端使用相同的临界区，一次复制 ready 和对应的结果。
+        rt_enter_critical();
+        boot = g_app_cfg_boot;
+        rt_exit_critical();
+
+        // 启动流程尚未发布交接，留到下一轮轮询再检查。
+        if (!boot.ready)
+        {
+            return;
+        }
+
+        // 将启动结果和计时起点转入 app 线程的私有上下文。
+        g_app_cfg.view.cfg_start_rc = boot.cfg_start_rc;
+        g_app_cfg.view.motion_init_rc = boot.motion_init_rc;
+        g_app_cfg.cfg_start_tick = boot.cfg_start_tick;
+
+        // 字段复制完成后再标记已领取，后续轮次跳过这段逻辑。
+        g_app_cfg.boot_adopted = true;
+    }
+
+    // 1. 读配置快照，确定最新目标，并在计步开关变化时更新目标修订号。
+    app_config_update_target(now);
+
+    if (g_app_cfg.view.motion_request_id != 0U)
+    {
+        // 2. 按旧请求 ID 追踪终态。旧请求收尾时释放它占用的跟踪位置。
+        app_motion_check_result(now);
+    }
+    else
+    {
+        // 3. 有请求在途就继续等待，空闲时按最新目标决定是否提交启停。
+        app_motion_step(now);
+    }
+
+    // 4. 发布同一轮的配置目标、保存状态和计步应用进度。
+    app_config_publish(now);
+}
+
+#endif
+
 
 #ifdef RT_USING_FINSH
 MSH_CMD_EXPORT(app_stats,

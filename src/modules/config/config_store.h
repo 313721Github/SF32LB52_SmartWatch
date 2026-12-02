@@ -73,6 +73,7 @@ typedef struct
     uint32_t non_ff_bytes;             // 已扫描范围内非 0xFF 字节数
 } config_store_nor_diag_t;
 
+int config_store_check_space_clean(void);
 //ram
 int config_store_mount_ram(void);   //首次准备并挂载唯一的 RAM 测试卷。
 int config_store_remount_ram(void); //卸载并重新挂载同一 RAM 镜像
@@ -87,9 +88,40 @@ config_store_nor_diag_t config_store_get_nor_diag(void);
 
 //测试模块
 #if WATCH_CONFIG_TEST_ENABLE
+typedef struct
+{
+    config_commit_stage_t first_stage; // 第一个文件操作错误发生的位置
+    int first_error;                   // 保留实际 OPEN/WRITE/SYNC/CLOSE 错误
+    int close_rc;                      // 实际关闭结果
+    int remove_rc;                     // 实际删除结果
+    int stat_after_rc;                 // LFS_ERR_NOENT 表示填充文件已不存在
+    int32_t blocks_before;             // 填充前 lfs_fs_size() 原值
+    int32_t blocks_after;              // 清理后 lfs_fs_size() 原值
+    uint32_t bytes_written;            // 文件接口实际接收的字节数
+    bool budget_hit;                   // 达到了本轮字节数或时间预算
+    bool cleanup_required;             // 已尝试创建，必须核对是否残留
+    bool cleanup_verified;             // 已查证固定路径不存在
+    uint32_t prog_calls;                  // 本轮实际下发的 NOR 页编程次数
+    uint32_t erase_calls;                 // 本轮实际下发的 NOR 扇区擦除次数
+} config_space_test_report_t;
+
 int config_store_mount_nor_test(config_test_case_t startup_test);
 // 由配置 worker 调用，在 RAM 卷内构造 CRC 错误或截断的 B 副本。
 int config_store_test_damage_ram_b(config_test_case_t test);
 
+// 在已挂载的 RAM 卷安装固定试件，写入前核对 A/B 基线。
+int config_store_test_install_ram_fixture(config_test_case_t test);
+
+// 以只读方式核对 B 文件的实际长度和全部原始字节。
+int config_store_test_verify_ram_fixture(config_test_case_t test);
+
+//在已挂载的 RAM 卷执行空间不足演练
+int config_store_test_ram_space(config_space_test_report_t *report);
+int config_store_test_check_nor(uint32_t confirmed_start);
+
+#if WATCH_CONFIG_TEST_NOR_SPACE
+int config_store_test_nor_space(uint32_t confirmed_start,
+                                config_space_test_report_t *report);
+#endif
 #endif
 #endif

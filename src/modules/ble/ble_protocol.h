@@ -24,6 +24,7 @@
 
 #define BLE_PROTOCOL_RESULT_BYTES           16U  // V1命令结果特征值固定16B，按协议逐字段编码，不使用结构体sizeof代替。
 #define BLE_PROTOCOL_STATUS_BYTES           20U  // V1状态特征值固定20B，包含版本、帧类型、标志、UTC及两类步数。
+#define BLE_PROTOCOL_CONFIG_STATUS_BYTES    20U  // V1配置状态特征值固定20B，包含版本、帧类型、标志、后端、代际及保存统计。
 
 /* V1线协议的UTC边界，接入时间服务时核对两侧常量保持一致。 */
 #define BLE_PROTOCOL_UTC_MIN UINT32_C(946684800)  // UTC下限，含2000-01-01 00:00:00，单位为Unix秒。
@@ -38,7 +39,8 @@ typedef enum
 typedef enum
 {
     BLE_PROTOCOL_FRAME_RESULT = 0x81, // 手表向手机提供的命令结果帧，包含请求ID、原命令、结果码和连接代际。
-    BLE_PROTOCOL_FRAME_STATUS = 0x82  // 手表向手机提供的状态帧，包含有效标志、UTC、启动累计步数和今日步数。
+    BLE_PROTOCOL_FRAME_STATUS = 0x82,  // 手表向手机提供的状态帧，包含有效标志、UTC、启动累计步数和今日步数。
+    BLE_PROTOCOL_FRAME_CONFIG_STATUS = 0x83 // 手表向手机提供的配置状态帧，包含有效标志、当前后端、代际和保存统计。
 } ble_protocol_frame_kind_t;
 
 /* 手机可见的业务结果码。由worker按错误层级决定映射。 */
@@ -88,6 +90,19 @@ typedef enum
 #define BLE_PROTOCOL_STATUS_TIME_STALE      UINT16_C(0x0020) // bit5：时间快照不可用或陈旧，客户端不能将对应UTC数值视为有效时间。
 #define BLE_PROTOCOL_STATUS_MOTION_STALE    UINT16_C(0x0040) // bit6：运动快照不可用或陈旧，客户端不能将对应步数视为有效计数。
 #define BLE_PROTOCOL_STATUS_KNOWN_MASK      UINT16_C(0x007F) // V1已定义的bit0..6掩码；bit7..15为保留位，发送时必须为0。
+
+// BLE 只读配置状态帧的 16 位标志。
+#define BLE_CFG_TARGET_VALID      UINT16_C(0x0001)  // bit 0：app 已确定配置目标，目标字段有效
+#define BLE_CFG_SAVED_VALID       UINT16_C(0x0002)  // bit 1：已有确认的持久化配置，保存值和序号有效
+#define BLE_CFG_DEFAULT_TARGET    UINT16_C(0x0004)  // bit 2：当前采用默认目标，包含启动等待超时后的默认值
+#define BLE_CFG_DIRTY             UINT16_C(0x0008)  // bit 3：当前 RAM 目标还有未确认保存的变更
+#define BLE_CFG_COMMITTING        UINT16_C(0x0010)  // bit 4：配置 worker 正在执行一笔提交
+#define BLE_CFG_SAVE_PENDING      UINT16_C(0x0020)  // bit 5：还有一批待保存请求，worker 尚未取走
+#define BLE_CFG_UNAVAILABLE       UINT16_C(0x0040)  // bit 6：应用配置快照当前不可用
+#define BLE_CFG_MOTION_TARGET_ON  UINT16_C(0x0080)  // bit 7：配置目标要求开启计步，仅目标有效时解读
+#define BLE_CFG_MOTION_VALID      UINT16_C(0x0100)  // bit 8：已取得有效的运动服务实况
+#define BLE_CFG_MOTION_RUNNING    UINT16_C(0x0200)  // bit 9：运动实况为 RUNNING，仅实况有效时解读
+#define BLE_CFG_KNOWN_MASK        UINT16_C(0x03FF)  // bit 0～9 为已定义标志，发送时保留位 10～15 清零
 
 /*
  * 分片解码结果。
@@ -153,6 +168,22 @@ typedef struct
     uint64_t today_steps; // 保留原值，编码时再压到V1的32位字段
 } ble_protocol_status_t;
 
+// BLE 配置状态编码使用的 RAM 结构，编码时按协议逐字段写入字节帧。
+typedef struct
+{
+    uint16_t flags;                 // 配置状态标志，使用 BLE_CFG_* 位定义
+    uint8_t cfg_phase;              // 配置服务阶段，例如加载中、就绪、只读或故障
+    uint8_t load_reason;            // 配置加载结果，例如选中有效副本、采用默认值或进入只读
+    uint8_t save_stage;             // 最近一次保存结果对应的提交阶段，例如写入、同步或读回
+    uint8_t motion_apply_state;     // 当前计步目标的应用进度，例如等待、已应用或失败
+    int32_t config_error;           // 配置启动或加载错误码，0 表示无对应错误
+    int32_t save_error;             // 最近一次保存的错误码，0 表示无对应错误
+    int32_t motion_error;           // 计步目标协调或应用错误码，0 表示无对应错误
+    uint8_t target_brightness_pct;  // 当前手动亮度目标，单位为百分比，TARGET_VALID 置位时有效
+    uint8_t saved_brightness_pct;   // 最近确认已保存的手动亮度，单位为百分比，SAVED_VALID 置位时有效
+    uint32_t active_sequence;       // 已确认活动副本的磁盘序号，SAVED_VALID 置位时有效，0 可为合法回绕值
+} ble_protocol_config_status_t;
+
 ble_protocol_codec_result_t ble_protocol_decode_fragment(const uint8_t *frame, size_t frame_length,
                                                         ble_protocol_fragment_t *out);
 ble_protocol_codec_result_t ble_protocol_decode_command( uint8_t version, uint8_t command,
@@ -162,5 +193,7 @@ ble_protocol_codec_result_t ble_protocol_encode_result(const ble_protocol_result
                                                         uint8_t *out, size_t out_capacity);
 ble_protocol_codec_result_t ble_protocol_encode_status(const ble_protocol_status_t *value, uint8_t *out,
                                                         size_t out_capacity);
+ble_protocol_codec_result_t ble_protocol_encode_config_status(const ble_protocol_config_status_t *value,
+                                                        uint8_t *out, size_t capacity);
 
 #endif

@@ -29,10 +29,11 @@ extern "C" {
  */
 typedef enum
 {
-    WATCH_BLE_GATT_RESULT = 0,   // 最近一条逻辑命令结果，固定16字节。
-    WATCH_BLE_GATT_STATUS,       // 时间与运动状态，固定20字节。
-    WATCH_BLE_GATT_RESULT_CCCD,  // 结果通知订阅配置，固定2字节。
-    WATCH_BLE_GATT_STATUS_CCCD   // 状态通知订阅配置，固定2字节。
+    WATCH_BLE_GATT_RESULT = 0,    // 最近一条逻辑命令结果，固定16字节。
+    WATCH_BLE_GATT_STATUS,        // 时间与运动状态，固定20字节。
+    WATCH_BLE_GATT_RESULT_CCCD,   // 结果通知订阅配置，固定2字节。
+    WATCH_BLE_GATT_STATUS_CCCD,   // 状态通知订阅配置，固定2字节。
+    WATCH_BLE_GATT_CONFIG_STATUS  // 配置状态，固定20字节。
 } watch_ble_gatt_value_t;
 
 // SDK事件经过适配后形成的项目内部控制事件。

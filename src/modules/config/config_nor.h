@@ -64,7 +64,11 @@ typedef enum
 {
     CONFIG_NOR_WRITE_NONE = 0, // 默认关闭底层写入和擦除
     CONFIG_NOR_WRITE_INIT,     // 一次经显式授权的 LittleFS 格式化
-    CONFIG_NOR_WRITE_COMMIT    // 一次 A/B 提交，覆盖关闭和读回核验
+    CONFIG_NOR_WRITE_COMMIT,    // 一次 A/B 提交，覆盖关闭和读回核验
+
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_TEST_NOR_SPACE
+    CONFIG_NOR_WRITE_TEST_SPACE, // 只覆盖一次诊断填充及清理
+#endif
 } config_nor_write_scope_t;
 
 // 单类操作的 GTIMER 耗时统计，单位为硬件计数。

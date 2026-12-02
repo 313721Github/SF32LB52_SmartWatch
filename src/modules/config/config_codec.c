@@ -34,8 +34,9 @@ static uint32_t config_load_le32(const uint8_t *bytes);         //读取四个�
 static void config_store_le16(uint8_t *bytes, uint16_t value);  //将16位整数编码为两个小端字节
 static void config_store_le32(uint8_t *bytes, uint32_t value);  //输出四个小端字节
 static uint32_t config_crc32_update(uint32_t state,const uint8_t *data,size_t length);//用一个字节段推进尚未最终异或的 CRC 状态
-static uint32_t config_v1_record_crc(const uint8_t *record);    //计算 V1 记录的 CRC，跳过头部的 CRC 字段
 
+static uint32_t config_record_crc(const uint8_t *record, size_t payload_len);           //计算配置记录的 CRC，跳过偏移 12～15 的 CRC 字段
+static config_record_t config_decode_v0(const uint8_t *data, size_t length);            //解码已核对 WCFG 标识和版本号的 V0 记录
 /* ------------------------------------------------------------ 公开函数 ------------------------------------------------------------ */
 
 /*
@@ -165,7 +166,7 @@ config_codec_result_t config_encode_v1(const config_values_t *values,uint32_t se
 
     // 头部和负载填完后再计算 CRC。计算函数会跳过偏移 12–15，
     // 因此可以直接把算好的 CRC 填入，省去预先清零的步骤。
-    crc = config_v1_record_crc(output);
+    crc = config_record_crc(output, CONFIG_V1_PAYLOAD_SIZE);
     config_store_le32(output + CONFIG_OFF_CRC, crc);
 
     return CONFIG_CODEC_OK;
@@ -203,6 +204,12 @@ config_record_t config_decode(const uint8_t *data, size_t length)
 
     // 先判断版本。识别到未知版本时，把结果交给上层按只读策略处理。
     schema = config_load_le16(data + CONFIG_OFF_SCHEMA);
+
+    if (schema == CONFIG_SCHEMA_V0)
+    {
+        return config_decode_v0(data, length);
+    }
+
     if (schema != CONFIG_SCHEMA_V1)
     {
         record.state = CONFIG_SLOT_UNSUPPORTED_SCHEMA;
@@ -223,7 +230,7 @@ config_record_t config_decode(const uint8_t *data, size_t length)
 
     // 取出文件里保存的 CRC，与根据当前字节重算的 CRC 比较。
     stored_crc = config_load_le32(data + CONFIG_OFF_CRC);
-    if (stored_crc != config_v1_record_crc(data))
+    if (stored_crc != config_record_crc(data, CONFIG_V1_PAYLOAD_SIZE))
     {
         return record;
     }
@@ -244,6 +251,7 @@ config_record_t config_decode(const uint8_t *data, size_t length)
     record.sequence = config_load_le32(data + CONFIG_OFF_SEQUENCE);
     record.values = decoded;
     record.state = CONFIG_SLOT_VALID;
+    record.schema = CONFIG_SCHEMA_V1;
 
     return record;
 }
@@ -338,21 +346,57 @@ static uint32_t config_crc32_update(uint32_t state, const uint8_t *data, size_t 
 }
 
 /*
- * 简介：计算 V1 记录的 CRC，跳过头部中的 CRC 字段。
- * 输入：record 指向至少 CONFIG_V1_RECORD_SIZE 个可读字节。
- *       参与校验的头部和负载须已填充，CRC 字段可以留空。
- * 返回值：头部 [0, 12) 和负载 [16, 24) 的合并 CRC。
- * 说明：两段共用同一个中间状态，只在最后做一次最终异或。
+ * 简介：计算配置记录的 CRC，跳过偏移 12～15 的 CRC 字段。
+ * 输入：record 为已初始化的记录，payload_len 为当前格式固定的负载长度。
+ * 返回值：头部 [0, 12) 和完整负载合并后的 CRC。
+ * 说明：头部和负载共用中间状态，最后只做一次最终异或。
  */
-static uint32_t config_v1_record_crc(const uint8_t *record)
+static uint32_t config_record_crc(const uint8_t *record, size_t payload_len)
 {
-    uint32_t state = UINT32_MAX;
+    uint32_t state = config_crc32_update(UINT32_MAX, record, CONFIG_OFF_CRC);
 
-    // CRC 字段从偏移 12 开始，先计算它之前的 12 个字节。
-    state = config_crc32_update(state, record, CONFIG_OFF_CRC);
-
-    // 从头部末尾（偏移 16）继续计算 8 字节负载，跳过中间的 CRC 字段。
-    state = config_crc32_update(state,record + CONFIG_HEADER_SIZE,CONFIG_V1_PAYLOAD_SIZE);
-
+    state = config_crc32_update(state, record + CONFIG_HEADER_SIZE, payload_len);
     return state ^ UINT32_MAX;
+}
+
+/*
+ * 简介：解码已核对 WCFG 标识和版本号的 V0 记录。
+ * 输入：data 为可读记录缓冲，length 为实际长度。
+ * 返回值：合法记录返回 VALID，其余返回 CORRUPT。
+ * 说明：先校验长度、CRC 和保留字节，再覆盖默认配置中的亮度与计步值。
+ */
+static config_record_t config_decode_v0(const uint8_t *data, size_t length)
+{
+    config_record_t record = { .state = CONFIG_SLOT_CORRUPT };
+    config_values_t values;
+
+    // 先确认完整记录可读，再访问头部和固定的负载偏移。
+    if (length != CONFIG_V0_RECORD_SIZE ||
+        config_load_le16(data + CONFIG_OFF_PAYLOAD_LEN) != CONFIG_V0_PAYLOAD_SIZE ||
+        config_load_le32(data + CONFIG_OFF_CRC) !=
+            config_record_crc(data, CONFIG_V0_PAYLOAD_SIZE))
+    {
+        return record;
+    }
+
+    if (data[CONFIG_HEADER_SIZE + 2u] != 0u ||
+        data[CONFIG_HEADER_SIZE + 3u] != 0u)
+    {
+        return record;
+    }
+
+    values = config_values_defaults();
+    values.brightness_pct = data[CONFIG_HEADER_SIZE];
+    values.motion_enabled = data[CONFIG_HEADER_SIZE + 1u];
+
+    if (!config_values_valid(&values))
+    {
+        return record;
+    }
+
+    record.state = CONFIG_SLOT_VALID;
+    record.schema = CONFIG_SCHEMA_V0;
+    record.sequence = config_load_le32(data + CONFIG_OFF_SEQUENCE);
+    record.values = values;
+    return record;
 }

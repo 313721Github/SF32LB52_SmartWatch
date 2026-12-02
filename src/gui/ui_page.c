@@ -9,7 +9,9 @@
 #include "time_calendar.h"
 #include "motion_service.h"
 #include "ui_touch_diag.h"
+#include "app_main.h"
 
+#define UI_SETTINGS_REFRESH_MS  250U                // 设置页快照刷新周期，单位毫秒
 #define UI_CLOCK_REFRESH_MS 250U
 #define UI_SENSOR_DIAG_REFRESH_MS       500U        //诊断页面初始刷新频率固定为2 Hz
 #define UI_SENSOR_DIAG_RECOVERY_MS      1000U       //从失败状态恢复到READY后显示1秒RECOVERED提示
@@ -81,7 +83,18 @@ typedef struct
     rt_tick_t notice_deadline;          // 当前通知的单调截止tick
 
 
-    lv_obj_t *settings_page;              // 根屏拥有的设置页容器
+    lv_obj_t *settings_page;                        // 根屏拥有的设置页容器
+    lv_obj_t *settings_target_label;                // 当前配置目标
+    lv_obj_t *settings_saved_label;                 // 已确认保存的配置
+    lv_obj_t *settings_feedback_label;              // 入队、接纳、保存及计步实况
+    lv_obj_t *settings_buttons[CONFIG_EDIT_COUNT];  // 按动作编号索引编辑按钮
+    lv_timer_t *settings_timer;                     // 仅设置页可见时需要刷新
+
+    lv_obj_t *settings_pressed_button;              // 本次触摸最初按下的按钮
+    lv_point_t settings_press_start;                // 按下时的屏幕坐标
+    bool settings_press_dragged;                    // 本次按压是否已变成拖动
+    bool settings_post_valid;                       // 本页是否曾尝试入队
+    rt_err_t settings_post_rc;                      // 最近一次实际投递的返回值
 
     lv_obj_t *system_info_page;
     lv_obj_t *system_info_title;
@@ -147,6 +160,24 @@ static const ui_menu_item_t g_ui_menu_items[] =
     { "设置", UI_PAGE_SETTINGS },
     { "系统信息", UI_PAGE_SYSTEM_INFO }
 };
+
+//设置页按钮定义
+typedef struct
+{
+    config_edit_action_t action;
+    const char *text;
+} ui_settings_button_t;
+
+static const ui_settings_button_t g_settings_items[] =
+{
+    { CONFIG_EDIT_BRIGHTNESS_DOWN,   "亮度 -" },
+    { CONFIG_EDIT_BRIGHTNESS_UP,     "亮度 +" },
+    { CONFIG_EDIT_TOGGLE_AUTO,       "切换自动亮度" },
+    { CONFIG_EDIT_TOGGLE_OVERRIDE,   "切换手动覆盖" },
+    { CONFIG_EDIT_CYCLE_SCREEN_OFF,  "切换息屏时间" },
+    { CONFIG_EDIT_TOGGLE_MOTION,     "切换计步" }
+};
+
 
 //公开函数声明
 rt_err_t ui_page_create(void);                              //创建ui界面
@@ -226,9 +257,22 @@ static rt_err_t ui_page_refresh_recent_notification(void);                  //�
 static rt_err_t ui_page_create_notification_overlay(lv_obj_t *parent);
 static void ui_page_notification_timer_cb(lv_timer_t *timer);
 static void ui_page_notification_close_cb(lv_event_t *event);
-static rt_err_t ui_page_u64_to_decimal(uint64_t value,
-                                      char *buffer,
+static rt_err_t ui_page_u64_to_decimal(uint64_t value, char *buffer,
                                       size_t capacity);             //把64位无符号计数转换为十进制字符串
+//设置页面
+static rt_err_t ui_page_create_settings(lv_obj_t *parent);          //创建设置页、编辑按钮及快照刷新定时器
+static void ui_page_settings_event_cb(lv_event_t *event);           //识别同一设置按钮上的有效短点击，提交一次编辑
+static void ui_page_refresh_settings(void);                 //根据应用快照更新设置值、反馈和编辑按钮
+static void ui_page_settings_timer_cb(lv_timer_t *timer);
+static void ui_page_settings_cancel_press(void);            //清除尚未完成的按钮捕获，后续释放事件无法沿用旧按压
+static bool ui_page_settings_is_active(void);               // 设置页可见且产品 UI 仍持有显示和输入时，才允许刷新及编辑
+static void ui_page_settings_set_text(lv_obj_t *label, const char *text);  // 文本变化后才让 LVGL 重排。传入的栈缓冲由 lv_label_set_text() 复制
+static void ui_page_settings_format_values(char *text, size_t capacity, const char *prefix,
+                                          const config_values_t *values);   // 格式化一份配置值。亮度与息屏均显示配置目标或保存值
+static const char *ui_page_settings_save_text(const app_config_snapshot_t *s);// 按阶段、待办和实际值判定保存状态。目标代际变化不等于新写入
+static const char *ui_page_settings_motion_text(const app_config_snapshot_t *s);//计步实况从运动服务读回。应用进度单独显示，便于观察过渡和失败
+static const char *ui_page_settings_apply_text(app_motion_apply_state_t state); // 将 app 的计步应用阶段映射成页面文案
+static void ui_page_settings_render_feedback(const app_config_snapshot_t *s);   // 本地投递结果和 app 累计接纳结果分别显示
 //---------------------------------------------------------------公开函数---------------------------------------------------------------
 
 /*
@@ -381,15 +425,7 @@ rt_err_t ui_page_create(void)
         goto create_failed;
     }
 
-    result = ui_page_create_placeholder(g_ui_page_context.root_screen,
-                                        "设置",
-                                        "亮度模式: --\n"
-                                        "息屏时间: --\n"
-                                        "运动设置: 预览\n"
-                                        "未保存 / 未应用",
-                                        RT_TRUE,
-                                        &g_ui_page_context.settings_page);
-
+    result = ui_page_create_settings(g_ui_page_context.root_screen);
     if (result != RT_EOK)
     {
         goto create_failed;
@@ -1844,6 +1880,7 @@ static void ui_page_cleanup(void)
     lv_timer_t *watchface_timer;
     lv_timer_t *motion_refresh_timer;
     lv_timer_t *notice_timer;
+    lv_timer_t *settings_timer;
     rt_base_t level;
     /*
      * 先保存根对象。
@@ -1854,6 +1891,7 @@ static void ui_page_cleanup(void)
     watchface_timer = g_ui_page_context.watchface_timer;
     motion_refresh_timer = g_ui_page_context.motion_refresh_timer;
     notice_timer = g_ui_page_context.notice_timer;
+    settings_timer = g_ui_page_context.settings_timer;
 
     //开始清空上下文前，将页面标记为不可用
     level = rt_hw_interrupt_disable();
@@ -1932,6 +1970,19 @@ static void ui_page_cleanup(void)
     g_ui_page_context.notice_close_dragged = RT_FALSE;
 
     g_ui_page_context.settings_page = RT_NULL;
+    g_ui_page_context.settings_timer = RT_NULL;
+    g_ui_page_context.settings_target_label = RT_NULL;
+    g_ui_page_context.settings_saved_label = RT_NULL;
+    g_ui_page_context.settings_feedback_label = RT_NULL;
+
+    for (size_t i = 0U; i < CONFIG_EDIT_COUNT; ++i)
+    {
+        g_ui_page_context.settings_buttons[i] = RT_NULL;
+    }
+
+    g_ui_page_context.settings_post_valid = false;
+    g_ui_page_context.settings_post_rc = RT_EOK;
+    ui_page_settings_cancel_press();
 
     g_ui_page_context.system_info_page = RT_NULL;
     g_ui_page_context.system_info_title = RT_NULL;
@@ -1963,6 +2014,11 @@ static void ui_page_cleanup(void)
     if (sensor_diag_timer != RT_NULL)
     {
         lv_timer_del(sensor_diag_timer);
+    }
+
+    if (settings_timer != RT_NULL)
+    {
+        lv_timer_del(settings_timer);
     }
 
     if (watchface_timer != RT_NULL)
@@ -2150,6 +2206,22 @@ static rt_err_t ui_page_show(ui_page_id_t target)
     g_ui_page_context.stats.current_page=target;
     g_ui_page_context.stats.switch_success++;
     rt_hw_interrupt_enable(level);
+
+    if (old_page == UI_PAGE_SETTINGS && target != UI_PAGE_SETTINGS)
+    {
+        ui_page_settings_cancel_press();
+        if (g_ui_page_context.settings_timer != RT_NULL)
+        {
+            lv_timer_pause(g_ui_page_context.settings_timer);
+        }
+    }
+
+    if (target == UI_PAGE_SETTINGS && g_ui_page_context.settings_timer != RT_NULL)
+    {
+        ui_page_refresh_settings();
+        lv_timer_reset(g_ui_page_context.settings_timer);
+        lv_timer_resume(g_ui_page_context.settings_timer);
+    }
 
     if (target == UI_PAGE_RECENT_NOTIFICATIONS)
     {
@@ -4049,6 +4121,497 @@ create_failed:
 }
 
 /*
+ * 简介：创建设置页、编辑按钮及快照刷新定时器。
+ * 输入：parent 为根屏。
+ * 返回值：成功 RT_EOK，页面重复创建或对象分配失败返回错误。
+ * 说明：仅 UI 线程调用。全部成功后才发布上下文指针。
+ */
+static rt_err_t ui_page_create_settings(lv_obj_t *parent)
+{
+    lv_obj_t *page = RT_NULL;
+    lv_obj_t *content;
+    lv_obj_t *labels[3] = {0};
+    lv_obj_t *buttons[CONFIG_EDIT_COUNT] = {0};
+    lv_timer_t *timer = RT_NULL;
+    rt_err_t rc;
+
+    if (g_ui_page_context.settings_page != RT_NULL ||
+        g_ui_page_context.settings_timer != RT_NULL)
+    {
+        return -RT_EBUSY;
+    }
+
+    rc = ui_page_create_placeholder(parent, "设置", RT_NULL, RT_TRUE, &page);
+    if (rc != RT_EOK)
+    {
+        return rc;
+    }
+
+    lv_obj_set_style_pad_all(page, 0, LV_PART_MAIN);
+
+    content = lv_obj_create(page);
+    if (content == RT_NULL)
+    {
+        goto create_failed;
+    }
+
+    // 在标题和 BACK 之间保留独立的纵向滚动区。
+    lv_obj_set_size(content, LV_PCT(88), LV_PCT(65));
+    lv_obj_align(content, LV_ALIGN_TOP_MID, 0, 76);
+    lv_obj_set_style_bg_opa(content, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(content, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(content, 8, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(content, 8, LV_PART_MAIN);
+    lv_obj_set_flex_flow(content, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(content, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(content, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_add_flag(content, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(content, LV_OBJ_FLAG_SCROLL_CHAIN);
+
+    for (size_t i = 0U; i < sizeof(labels) / sizeof(labels[0]); ++i)
+    {
+        labels[i] = lv_label_create(content);
+        if (labels[i] == RT_NULL)
+        {
+            goto create_failed;
+        }
+
+        lv_obj_set_width(labels[i], LV_PCT(100));
+        lv_label_set_long_mode(labels[i], LV_LABEL_LONG_WRAP);
+        lv_ext_set_local_font(labels[i], FONT_SMALL, LV_COLOR_WHITE);
+        lv_obj_clear_flag(labels[i],
+                          LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    }
+
+    lv_label_set_text(labels[0], "正在加载");
+    lv_label_set_text(labels[1], "已保存：--");
+    lv_label_set_text(labels[2], "");
+
+    for (size_t i = 0U; i < sizeof(g_settings_items) / sizeof(g_settings_items[0]); ++i)
+    {
+        const ui_settings_button_t *item = &g_settings_items[i];
+        lv_obj_t *button = lv_btn_create(content);
+        lv_obj_t *label;
+
+        if (button == RT_NULL)
+        {
+            goto create_failed;
+        }
+
+        lv_obj_set_size(button, LV_PCT(100), 44);
+        lv_obj_clear_flag(button, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_state(button, LV_STATE_DISABLED);
+
+        label = lv_label_create(button);
+        if (label == RT_NULL)
+        {
+            goto create_failed;
+        }
+
+        lv_label_set_text(label, item->text);
+        lv_ext_set_local_font(label, FONT_NORMAL, LV_COLOR_WHITE);
+        lv_obj_clear_flag(label, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_center(label);
+
+        if (lv_obj_add_event_cb(button, ui_page_settings_event_cb,
+                               LV_EVENT_ALL, (void *)item) == RT_NULL)
+        {
+            goto create_failed;
+        }
+
+        buttons[item->action] = button;
+    }
+
+    timer = lv_timer_create(ui_page_settings_timer_cb, UI_SETTINGS_REFRESH_MS, RT_NULL);
+    if (timer == RT_NULL)
+    {
+        goto create_failed;
+    }
+    lv_timer_pause(timer);
+
+    // 页面和定时器齐全后，再交给统一的切页及清理逻辑。
+    g_ui_page_context.settings_page = page;
+    g_ui_page_context.settings_target_label = labels[0];
+    g_ui_page_context.settings_saved_label = labels[1];
+    g_ui_page_context.settings_feedback_label = labels[2];
+    memcpy(g_ui_page_context.settings_buttons, buttons, sizeof(buttons));
+    g_ui_page_context.settings_timer = timer;
+    return RT_EOK;
+
+create_failed:
+    if (timer != RT_NULL)
+    {
+        lv_timer_del(timer);
+    }
+    lv_obj_del(page);
+    return -RT_ENOMEM;
+}
+
+// 清除尚未完成的按钮捕获，后续释放事件无法沿用旧按压。
+static void ui_page_settings_cancel_press(void)
+{
+    g_ui_page_context.settings_pressed_button = RT_NULL;
+    g_ui_page_context.settings_press_start = (lv_point_t){0};
+    g_ui_page_context.settings_press_dragged = false;
+}
+
+// 设置页可见且产品 UI 仍持有显示和输入时，才允许刷新及编辑。
+static bool ui_page_settings_is_active(void)
+{
+    ui_touch_diag_stats_t touch;
+
+    return g_ui_page_context.stats.created == RT_TRUE &&
+           g_ui_page_context.stats.current_page == UI_PAGE_SETTINGS &&
+           g_ui_page_context.settings_page != RT_NULL &&
+           !lv_obj_has_flag(g_ui_page_context.settings_page, LV_OBJ_FLAG_HIDDEN) &&
+           g_ui_page_context.notice_visible == RT_FALSE &&
+           ui_touch_diag_get_stats(&touch) == RT_EOK &&
+           touch.enabled == RT_FALSE;
+}
+
+// 文本变化后才让 LVGL 重排。传入的栈缓冲由 lv_label_set_text() 复制。
+static void ui_page_settings_set_text(lv_obj_t *label, const char *text)
+{
+    if (strcmp(lv_label_get_text(label), text) != 0)
+    {
+        lv_label_set_text(label, text);
+    }
+}
+
+
+// 格式化一份配置值。亮度与息屏均显示配置目标或保存值。
+static void ui_page_settings_format_values(char *text, size_t capacity,const char *prefix,  const config_values_t *values)
+{
+    char timeout[24];
+
+    if (values->screen_off_timeout_s == 0U)
+    {
+        rt_snprintf(timeout, sizeof(timeout), "关闭");
+    }
+    else
+    {
+        rt_snprintf(timeout, sizeof(timeout), "%lu 秒",
+                    (unsigned long)values->screen_off_timeout_s);
+    }
+
+    rt_snprintf(text, capacity,
+                "%s\n亮度 %u%%  自动 %s  覆盖 %s\n息屏 %s  计步 %s",
+                prefix, (unsigned int)values->brightness_pct,
+                values->auto_brightness ? "开" : "关",
+                values->manual_override ? "开" : "关",
+                timeout, values->motion_enabled ? "开" : "关");
+}
+
+// 按阶段、待办和实际值判定保存状态。目标代际变化不等于新写入。
+static const char *ui_page_settings_save_text(const app_config_snapshot_t *s)
+{
+    if (s->cfg_start_rc != RT_EOK)
+    {
+        return "配置启动失败";
+    }
+
+    switch (s->cfg_phase)
+    {
+        case CONFIG_SERVICE_STOPPED:
+        case CONFIG_SERVICE_STARTING:
+            return "正在加载";
+        case CONFIG_SERVICE_FAULT:
+            return s->save_error != 0 ? "保存失败" : "配置加载失败";
+        case CONFIG_SERVICE_READ_ONLY:
+            return "只读";
+        case CONFIG_SERVICE_NEEDS_INIT:
+            return "待初始化";
+        default:
+            break;
+    }
+
+    if (s->committing)
+    {
+        return s->save_pending ? "保存中，还有调整待保存" : "保存中";
+    }
+    if (s->save_error != 0)
+    {
+        return "保存失败";
+    }
+    if (s->dirty)
+    {
+        return "待保存";
+    }
+    if (s->saved_valid && s->source == APP_CFG_SOURCE_SAVED)
+    {
+        return "已保存";
+    }
+    return "未保存";
+}
+
+// 计步实况从运动服务读回。应用进度单独显示，便于观察过渡和失败。
+static const char *ui_page_settings_motion_text(const app_config_snapshot_t *s)
+{
+    if (!s->motion_state_valid)
+    {
+        return "--";
+    }
+
+    switch (s->motion_state)
+    {
+        case MOTION_SERVICE_RUNNING: return "运行";
+        case MOTION_SERVICE_STOPPED: return "停止";
+        case MOTION_SERVICE_FAULT:   return "故障";
+        default:                     return "启动中";
+    }
+}
+// 将 app 的计步应用阶段映射成页面文案。
+static const char *ui_page_settings_apply_text(app_motion_apply_state_t state)
+{
+    switch (state)
+    {
+    case APP_MOTION_PENDING:     return "等待执行";
+    case APP_MOTION_VERIFY:      return "正在确认";
+    case APP_MOTION_APPLIED:     return "已应用";
+    case APP_MOTION_FAILED:      return "应用失败";
+    case APP_MOTION_UNCONFIRMED: return "未确认";
+    default:                     return "等待协调";
+    }
+}
+
+// 本地投递结果和 app 累计接纳结果分别显示。
+static void ui_page_settings_render_feedback(const app_config_snapshot_t *s)
+{
+    char text[320];
+    char post[48];
+    char edit[96];
+
+    if (!g_ui_page_context.settings_post_valid)
+    {
+        rt_snprintf(post, sizeof(post), "投递：--");
+    }
+    else if (g_ui_page_context.settings_post_rc == RT_EOK)
+    {
+        rt_snprintf(post, sizeof(post), "投递：已入队");
+    }
+    else
+    {
+        rt_snprintf(post, sizeof(post), "投递失败：%d",
+                    (int)g_ui_page_context.settings_post_rc);
+    }
+
+    if (s->edit_seen == 0U)
+    {
+        rt_snprintf(edit, sizeof(edit), "接纳：--");
+    }
+    else
+    {
+        rt_snprintf(edit, sizeof(edit), "接纳 %lu  拒绝 %lu  最近 %d",
+                    (unsigned long)s->edit_accepted,
+                    (unsigned long)s->edit_rejected,
+                    (int)s->last_edit_rc);
+    }
+
+    rt_snprintf(text, sizeof(text),
+                "%s\n%s\n%s\n加载原因 %u  启动 %d  读取 %d  保存 %d\n"
+                "计步实况 %s  %s (%d)",
+                post, edit, ui_page_settings_save_text(s),
+                (unsigned int)s->load_reason, (int)s->cfg_start_rc,
+                s->load_error, s->save_error,
+                ui_page_settings_motion_text(s),
+                ui_page_settings_apply_text(s->motion_apply_state),
+                (int)s->motion_apply_rc);
+    ui_page_settings_set_text(g_ui_page_context.settings_feedback_label, text);
+}
+
+/*
+ * 简介：根据应用快照更新设置值、反馈和编辑按钮。
+ * 输入：无。
+ * 返回值：无。
+ * 说明：仅 UI 线程调用。处于 READY 时允许继续编辑，包括正在合并或保存时。
+ */
+static void ui_page_refresh_settings(void)
+{
+    app_config_snapshot_t s;
+    char text[160];
+    bool editable;
+    rt_err_t rc;
+
+    if (!ui_page_settings_is_active())
+    {
+        return;
+    }
+
+    rc = app_config_get_snapshot(&s);
+    editable = rc == RT_EOK &&
+               s.cfg_phase == CONFIG_SERVICE_READY &&
+               s.source != APP_CFG_SOURCE_WAIT;
+
+    for (size_t i = CONFIG_EDIT_NONE + 1U; i < CONFIG_EDIT_COUNT; ++i)
+    {
+        lv_obj_t *button = g_ui_page_context.settings_buttons[i];
+
+        if (editable)
+        {
+            lv_obj_clear_state(button, LV_STATE_DISABLED);
+        }
+        else
+        {
+            lv_obj_add_state(button, LV_STATE_DISABLED);
+        }
+    }
+
+    if (!editable)
+    {
+        ui_page_settings_cancel_press();
+    }
+
+    if (rc != RT_EOK)
+    {
+        ui_page_settings_set_text(g_ui_page_context.settings_target_label,
+                                  rc == -RT_ENOSYS ? "配置功能不可用" : "正在加载");
+        ui_page_settings_set_text(g_ui_page_context.settings_saved_label, "已保存：--");
+        ui_page_settings_set_text(g_ui_page_context.settings_feedback_label, "");
+        return;
+    }
+
+    if (s.source == APP_CFG_SOURCE_WAIT)
+    {
+        ui_page_settings_set_text(g_ui_page_context.settings_target_label, "正在加载");
+    }
+    else
+    {
+        const char *title = "策略目标";
+
+        if (s.source == APP_CFG_SOURCE_DEFAULT || s.source == APP_CFG_SOURCE_TIMEOUT)
+        {
+            title = "策略目标（默认值）";
+        }
+
+        ui_page_settings_format_values(text, sizeof(text), title, &s.target);
+        ui_page_settings_set_text(g_ui_page_context.settings_target_label, text);
+    }
+
+    if (s.saved_valid)
+    {
+        ui_page_settings_format_values(text, sizeof(text), "已保存值", &s.saved);
+        ui_page_settings_set_text(g_ui_page_context.settings_saved_label, text);
+    }
+    else
+    {
+        ui_page_settings_set_text(g_ui_page_context.settings_saved_label, "未保存");
+    }
+
+    ui_page_settings_render_feedback(&s);
+}
+
+/*
+ * 简介：识别同一设置按钮上的有效短点击，提交一次编辑。
+ * 输入：event 为 LVGL 事件，user_data 借用静态按钮描述。
+ * 返回值：无。
+ * 说明：仅 UI 线程调用。拖动、滚动、按压丢失或显示层切换均作废本次点击。
+ */
+static void ui_page_settings_event_cb(lv_event_t *event)
+{
+    const ui_settings_button_t *item = lv_event_get_user_data(event);
+    lv_event_code_t code = lv_event_get_code(event);
+    lv_obj_t *button = lv_event_get_current_target(event);
+    lv_indev_t *indev;
+    lv_point_t point;
+    lv_area_t area;
+    app_config_snapshot_t s;
+    int dx;
+    int dy;
+    bool clicked;
+
+    if (code == LV_EVENT_PRESS_LOST)
+    {
+        if (g_ui_page_context.settings_pressed_button == button)
+        {
+            ui_page_settings_cancel_press();
+        }
+        return;
+    }
+
+    if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING &&
+        code != LV_EVENT_SHORT_CLICKED)
+    {
+        return;
+    }
+
+    if (item == RT_NULL || item->action <= CONFIG_EDIT_NONE ||
+        item->action >= CONFIG_EDIT_COUNT ||
+        g_ui_page_context.settings_buttons[item->action] != button ||
+        !ui_page_settings_is_active() || lv_obj_has_state(button, LV_STATE_DISABLED))
+    {
+        ui_page_settings_cancel_press();
+        return;
+    }
+
+    indev = lv_indev_get_act();
+    if (indev == RT_NULL || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
+    {
+        ui_page_settings_cancel_press();
+        return;
+    }
+    lv_indev_get_point(indev, &point);
+
+    if (code == LV_EVENT_PRESSED)
+    {
+        g_ui_page_context.settings_pressed_button = button;
+        g_ui_page_context.settings_press_start = point;
+        g_ui_page_context.settings_press_dragged = false;
+        return;
+    }
+
+    if (g_ui_page_context.settings_pressed_button != button)
+    {
+        return;
+    }
+
+    dx = (int)point.x - (int)g_ui_page_context.settings_press_start.x;
+    dy = (int)point.y - (int)g_ui_page_context.settings_press_start.y;
+    if (dx > UI_MENU_TAP_SLOP_PX || dx < -UI_MENU_TAP_SLOP_PX ||
+        dy > UI_MENU_TAP_SLOP_PX || dy < -UI_MENU_TAP_SLOP_PX ||
+        lv_indev_get_scroll_obj(indev) != RT_NULL)
+    {
+        g_ui_page_context.settings_press_dragged = true;
+    }
+
+    if (code != LV_EVENT_SHORT_CLICKED)
+    {
+        return;
+    }
+
+    lv_obj_get_coords(button, &area);
+    clicked = !g_ui_page_context.settings_press_dragged &&
+              point.x >= area.x1 && point.x <= area.x2 &&
+              point.y >= area.y1 && point.y <= area.y2;
+    ui_page_settings_cancel_press();
+
+    if (!clicked)
+    {
+        return;
+    }
+
+    // 短点击结束时复查最新快照。服务消费时仍会做最终准入检查。
+    if (app_config_get_snapshot(&s) != RT_EOK ||
+        s.cfg_phase != CONFIG_SERVICE_READY || s.source == APP_CFG_SOURCE_WAIT)
+    {
+        ui_page_refresh_settings();
+        return;
+    }
+
+    g_ui_page_context.settings_post_rc = app_settings_post_edit(item->action);
+    g_ui_page_context.settings_post_valid = true;
+
+    // 当场更新队列反馈，目标值和接纳结果由后续 app 快照更新。
+    ui_page_settings_render_feedback(&s);
+}
+
+// 定时刷新复用同一可见性、通知遮罩及触摸诊断门禁。
+static void ui_page_settings_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    ui_page_refresh_settings();
+}
+
+/*
  * 简介：创建运动页面和可更新的详情标签。
  * 输入：parent为有效根屏，不可为RT_NULL。
  * 返回值：成功返回RT_EOK，参数无效返回-RT_EINVAL，
@@ -5459,8 +6022,11 @@ rt_err_t ui_page_notification_close(uint32_t expected_id, ui_notice_close_reason
         refresh_result = ui_page_refresh_recent_notification();
         break;
 
+    case UI_PAGE_SETTINGS:
+        ui_page_refresh_settings();
+        break;
     default:
-        /* 菜单、设置和系统信息目前没有周期业务刷新。 */
+        /* 菜单和系统信息目前没有周期业务刷新。 */
         break;
     }
 
@@ -5553,6 +6119,8 @@ rt_err_t ui_page_get_notice_view(ui_notice_view_t *view)
  */
 static void ui_page_cancel_product_touch(void)
 {
+    ui_page_settings_cancel_press();
+
     lv_indev_t *indev;
 
     g_ui_page_context.menu_pressed_row = RT_NULL;

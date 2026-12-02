@@ -5,5 +5,7 @@ cwd = GetCurrentDir()
 src = Glob('*.c')
 inc = [cwd]
 
-group = DefineGroup('app_submodule', src, depend = [''], CPPPATH = inc)
+app_defines = []
+if GetBoardName() == 'sf32lb52-lchspi-ulp_hcpu': app_defines.append('WATCH_APP_CONFIG_ENABLED')
+group = DefineGroup('app_submodule', src, depend = [''], CPPPATH = inc,LOCAL_CPPDEFINES=app_defines,)
 Return('group')

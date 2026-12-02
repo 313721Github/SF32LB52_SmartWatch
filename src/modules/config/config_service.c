@@ -4,6 +4,7 @@
 #include "config_select.h"
 #include "ptab.h"
 #include "config_ram_bd.h"
+#include <rthw.h>
 
 #define CFG_WORK_STACK_SIZE    4096u        // 配置 worker 的线程栈大小，单位字节
 #define CFG_WORK_PRIORITY        22u        // 配置 worker 的 RT-Thread 线程优先级
@@ -12,6 +13,7 @@
 #define CFG_MAX_DELAY_MS       3000         // 从首个待保存变更起算的合并期限，单位毫秒
 #define CFG_WAKE_FALLBACK_MS    100         // 未收到唤醒事件时，worker 的兜底检查间隔，单位毫秒
 #define CFG_WORK_SLICE_TICKS 10u            // 配置 worker 的调度时间片，单位 tick
+#define CFG_EDIT_BRIGHTNESS_STEP_PCT  5     // 每次编辑增减的亮度百分点
 
 // worker 从待保存状态中复制出的一次提交任务。
 // 任务取出后，本次提交始终使用这份副本。期间收到的新目标留待后续处理。
@@ -21,6 +23,13 @@ typedef struct
     uint32_t generation;      // 该值对应的 RAM 请求代际，用于归属提交结果
     uint32_t sequence;        // 写入文件的磁盘序号，回绕到 0 仍有效
     config_slot_id_t target;  // 本次提交选中的非活动副本，取 A 或 B
+    bool is_migration;
+
+#if WATCH_CONFIG_TEST_ENABLE
+    config_test_case_t test_case;  // 随作业领取的用例，NONE 表示普通保存
+    uint32_t test_id;              // Shell 受理时分配的测试 ID
+    uint32_t expected_generation;  // 测试准备阶段绑定的目标代际
+#endif
 } config_job_t;
 
 static struct rt_mutex g_cfg_lock;  // 保护配置服务上下文，保证状态快照和关联字段一致
@@ -46,6 +55,7 @@ typedef struct
 #endif
     config_test_case_t startup_test; // 本次上电的启动用例，仅首次加载使用
 
+    config_save_stats_t save_stats;
 } config_service_context_t;
 
 static config_service_context_t g_cfg_ctx;
@@ -55,22 +65,44 @@ rt_err_t config_service_start_ram(void);        //选择 RAM 后端并启动配�
 rt_err_t config_service_start_nor(void);        //选择 NOR 后端并启动配置 worker
 rt_err_t config_service_request_nor_init(uint32_t confirmed_start); //登记一次专用 NOR 的首次初始化请求
 rt_err_t config_service_submit(const config_values_t *values,uint32_t *generation);//受理一个完整配置值，并安排合并保存
-rt_err_t config_service_get_status(config_service_status_t *out);   //复制一次一致的状态快照
+rt_err_t config_service_submit_edit(config_edit_action_t action, uint32_t *generation);//基于服务内最新目标原子地应用一次相对编辑
+rt_err_t config_service_get_status(config_service_status_t *out);   //按原等待语义取得配置快照
 rt_err_t config_service_request_reload_ram(void);   //请求 worker 正常重挂载 RAM 卷并重选 A/B
+rt_err_t config_service_try_get_status(config_service_status_t *out);   //立即尝试取得配置快照
+
 //私有函数声明
 static rt_err_t config_service_start(config_backend_t backend,config_test_case_t startup_test);         //启动指定后端的唯一配置 worker
 static void config_worker_entry(void *parameter);                       //独占 LittleFS，串行执行加载、重挂载和提交
 static void config_worker_load(config_backend_t backend, bool reload,
                                 bool after_init,config_test_case_t startup_test);//挂载或重挂载指定后端，读取 A/B 并发布选择结果
-static bool config_worker_take_job(rt_tick_t now, config_job_t *job);   //在期限满足时取出一个不可变的提交快照
+static bool config_worker_take_job(config_job_t *job, rt_tick_t *wait_ticks);   //在期限满足时取出一个不可变的提交快照
 static void config_worker_finish(const config_job_t *job,config_commit_result_t result);//发布一次提交的终态
+static rt_err_t config_service_copy_status(config_service_status_t *out,rt_int32_t wait_ticks); //按指定等待策略复制配置服务的一致快照
+static rt_err_t config_apply_edit(config_edit_action_t action,config_values_t *candidate);      //把一条设置动作应用到配置候选副本
+
+static rt_err_t config_service_submit_impl(const config_values_t *values, config_edit_action_t action,
+                                           uint32_t *generation, rt_int32_t wait_ticks);        //在同一把锁下生成候选配置并登记保存状态
+static void config_save_count_inc(uint32_t *counter);// 调用方已持有 g_cfg_lock。计数达到上限后保持最大值
+static void config_schedule_migration_locked(config_service_status_t *loaded, rt_tick_t now);  // 为选中的 V0 副本登记一次 V1 迁移
+
 
 #if WATCH_CONFIG_TEST_ENABLE
 static void config_worker_fill_job_locked(config_job_t *job);           //根据当前目标和活动副本填写一次提交作业
 static int config_worker_test_ram_fallback(config_test_case_t test);    //构造坏 B，重挂载 RAM 卷并验证回退到 A
+static int config_worker_test_compat(config_test_status_t *test);       //安装并验证 RAM 试件，必要时绑定一笔后续提交
 static bool config_worker_process_test(void);                           //领取并执行一笔待办测试，再发布测试终态
 static int config_worker_test_ram_write_fail(config_test_status_t *test_status);//从 B/2/60% 发起一次写 A/3/50% 的故障提交，并重挂载验证旧 B
+static bool config_test_is_compat_case(config_test_case_t test);   //第四批 B 的六个编号连续追加。任务 08 编号沿用原值
+static int config_worker_verify_compat_commit(config_test_status_t *test);  //验证兼容性提交的结果，必要时重挂载 RAM 卷并验证回退到 A
+static void config_worker_run_compat_commit(config_backend_t backend,
+                                            const config_job_t *job);  //在指定后端执行一次兼容性提交，必要时重挂载 RAM 卷并验证回退到 A
+static rt_err_t config_worker_test_cut_before_open(const config_job_t *job);    //在 NOR 提交取件后、打开目标文件前软件复位，验证回退到 A
+static bool config_test_active_matches(const config_test_status_t *test,
+                                       const config_record_t *record);  //检查当前活动副本是否与测试记录匹配
+static int config_worker_prepare_cut(config_test_status_t *test);  //在 NOR 提交取件后、打开目标文件前软件复位，验证回退到 A
+static int config_worker_test_space(config_test_status_t *test);  //在已挂载的 RAM 卷执行空间不足演练，验证提交失败和旧副本保留
 #endif
+
 /* ------------------------------------------------------------ 公开函数 ------------------------------------------------------------ */
 
 /*
@@ -167,159 +199,63 @@ rt_err_t config_service_request_nor_init(uint32_t confirmed_start)
     return RT_EOK;
 }
 /*
- * 简介：受理一个完整配置值，并安排合并保存。
- * 输入：values 借用且非空；generation 为可空的代际输出。
- * 返回值：RT_EOK 表示 RAM 受理或合并，尚未确认保存。
- * 说明：仅线程调用。锁内复制并更新待办，锁外发送事件。
+ * 简介：受理一份完整配置并安排合并保存。
+ * 输入：values 为调用期间保持有效的配置，generation 为可空输出。
+ * 返回值：RAM 受理或去重返回 RT_EOK，其他情况返回错误。
+ * 说明：保留现有 Shell 和诊断调用的等待语义。
+ *       空卷首次显式提交默认值仍会登记保存。
  */
-rt_err_t config_service_submit(const config_values_t *values, uint32_t *generation)
+rt_err_t config_service_submit(const config_values_t *values,
+                               uint32_t *generation)
 {
-    config_service_status_t *status = &g_cfg_ctx.status;
-    bool ipc_ready;
-    bool same_target;
-    bool already_saved;
-    bool notify_worker = false;
-    uint32_t accepted_generation;
-    rt_err_t rc;
-    rt_tick_t now;
-
-    // 检查完整配置。config_values_valid() 已处理空指针。
     if (!config_values_valid(values))
     {
         return -RT_EINVAL;
     }
 
-    // 与 start_ram() 和 get_status() 使用同一临界区访问 IPC 就绪标志。
-    rt_enter_critical();
-    ipc_ready = g_cfg_ipc_ready;
-    rt_exit_critical();
-
-    if (!ipc_ready)
-    {
-        return -RT_EBUSY;
-    }
-
-    rc = rt_mutex_take(&g_cfg_lock, RT_WAITING_FOREVER);
-    if (rc != RT_EOK)
-    {
-        return rc;
-    }
-
-#if WATCH_CONFIG_TEST_ENABLE
-    // 测试需要独占这段服务流程，防止普通请求改变试件和代际。
-    if (g_cfg_ctx.test_pending != CONFIG_TEST_NONE || g_cfg_ctx.test_running)
-    {
-        rt_mutex_release(&g_cfg_lock);
-        return -RT_EBUSY;
-    }
-#endif
-
-    // reload_pending 覆盖重载已登记、尚未被 worker 取走的窗口。
-    // worker 取走重载时会把 phase 切到 STARTING，继续挡住保存请求。
-    if (status->phase != CONFIG_SERVICE_READY ||
-        g_cfg_ctx.startup_test != CONFIG_TEST_NONE ||
-        g_cfg_ctx.reload_pending)
-    {
-        rt_mutex_release(&g_cfg_lock);
-        return -RT_EBUSY;
-    }
-
-    same_target = config_values_equal(&status->desired, values);
-    already_saved = status->saved_valid &&
-                    !status->dirty &&
-                    config_values_equal(&status->saved, values);
-
-    // 重复提交同一目标时，沿用已有代际和原来的合并期限。
-    if (same_target && (g_cfg_ctx.pending || status->committing || already_saved))
-    {
-        accepted_generation = status->desired_generation;
-    }
-    else
-    {
-        now = rt_tick_get();
-
-        status->desired = *values;
-        ++status->desired_generation;
-        accepted_generation = status->desired_generation;
-
-        // 首次进入待办时记录批次起点。后续更新沿用这个起点，
-        // 以便 worker 从首个待办起计算 3000 ms 的合并期限。
-        if (!g_cfg_ctx.pending)
-        {
-            g_cfg_ctx.pending = true;
-            g_cfg_ctx.pending_since = now;
-        }
-
-        // 每次真正登记新代际时刷新静默期起点。
-        g_cfg_ctx.last_change = now;
-        status->dirty = true;
-        notify_worker = true;
-    }
-
-    rt_mutex_release(&g_cfg_lock);
-
-    if (generation != RT_NULL)
-    {
-        *generation = accepted_generation;
-    }
-
-    if (notify_worker)
-    {
-        // RAM 待办已受理。事件负责及时唤醒，发送失败时由 worker
-        // 的 100 ms 超时检查接手，因此这里仍返回受理成功。
-        (void)rt_event_send(&g_cfg_event, CFG_EVENT_WORK);
-    }
-
-    return RT_EOK;
+    return config_service_submit_impl(values, CONFIG_EDIT_NONE,
+                                      generation, RT_WAITING_FOREVER);
 }
 
 /*
- * 简介：复制一次一致的状态快照。
- * 输入：out 为调用者拥有的非空缓冲。
- * 返回值：成功为 RT_EOK。
- * 说明：短锁内只做值复制，外部打印在锁外。
+ * 简介：基于服务内最新目标原子地应用一次相对编辑。
+ * 输入：action 为有效设置动作，generation 为可空输出。
+ * 返回值：RAM 受理或去重返回 RT_EOK，锁忙返回 -RT_EBUSY。
+ * 说明：仅线程调用。成功时才填写请求代际。
  */
-rt_err_t config_service_get_status(config_service_status_t *out)
+rt_err_t config_service_submit_edit(config_edit_action_t action,
+                                    uint32_t *generation)
 {
-    bool ipc_ready;
-    rt_err_t rc;
-
-    if (out == RT_NULL)
+    if (action <= CONFIG_EDIT_NONE || action >= CONFIG_EDIT_COUNT)
     {
         return -RT_EINVAL;
     }
 
-    // 在单核 HCPU 的线程上下文中，短暂锁住调度读取启动标志。
-    // 启动入口也在同样的临界区内发布该标志。
-    rt_enter_critical();
-    ipc_ready = g_cfg_ipc_ready;
-    rt_exit_critical();
-
-    if (!ipc_ready)
-    {
-        // 默认值可作为运行目标使用。其余字段零初始化，
-        // saved_valid 为 false，表示还没有已确认的已保存配置。
-        *out = (config_service_status_t)
-        {
-            .phase = CONFIG_SERVICE_STOPPED,
-            .active_slot = CONFIG_SLOT_ID_NONE,
-            .desired = config_values_defaults()
-        };
-
-        return RT_EOK;
-    }
-
-    rc = rt_mutex_take(&g_cfg_lock, RT_WAITING_FOREVER);
-    if (rc != RT_EOK)
-    {
-        return rc;
-    }
-
-    // 整体复制，确保配置值、代际和最近提交结果来自同一次快照。
-    *out = g_cfg_ctx.status;
-
-    return rt_mutex_release(&g_cfg_lock);
+    return config_service_submit_impl(RT_NULL, action, generation, 0);
 }
+/*
+ * 简介：按原等待语义取得配置快照。
+ * 输入：out 为调用者提供的非空输出缓冲。
+ * 返回值：成功返回 RT_EOK，失败返回相应错误。
+ * 说明：供现有 Shell 和配置内部调用。
+ */
+rt_err_t config_service_get_status(config_service_status_t *out)
+{
+    return config_service_copy_status(out, RT_WAITING_FOREVER);
+}
+/*
+ * 简介：立即尝试取得配置快照。
+ * 输入：out 为调用者提供的非空输出缓冲。
+ * 返回值：成功返回 RT_EOK；锁忙返回 -RT_EBUSY；其余错误原样返回。
+ * 说明：供 app 线程轮询。调用方只在返回 RT_EOK 时采用输出。
+ */
+rt_err_t config_service_try_get_status(config_service_status_t *out)
+{
+    const rt_err_t rc = config_service_copy_status(out, 0);
+
+    return (rc == -RT_ETIMEOUT) ? -RT_EBUSY : rc;
+}
+
 /*
  * 简介：请求 worker 正常重挂载 RAM 卷并重选 A/B。
  * 返回值：RT_EOK 表示请求已登记，结果由 worker 发布。
@@ -397,7 +333,8 @@ rt_err_t config_service_request_test(config_test_case_t test, uint32_t *id)
     // 单槽入口受理三种 RAM 用例。NOR 启动注入有独立入口。
     if (id == RT_NULL ||(test != CONFIG_TEST_RAM_CRC &&
                         test != CONFIG_TEST_RAM_TRUNC &&
-                        test != CONFIG_TEST_RAM_WRITE_FAIL))
+                        test != CONFIG_TEST_RAM_WRITE_FAIL&&
+         !config_test_is_compat_case(test)))
     {
         return -RT_EINVAL;
     }
@@ -421,6 +358,7 @@ rt_err_t config_service_request_test(config_test_case_t test, uint32_t *id)
     if (status->backend != CONFIG_BACKEND_RAM ||
         status->phase != CONFIG_SERVICE_READY ||
         status->dirty || status->committing ||
+        status->active_schema != CONFIG_SCHEMA_V1 ||
         g_cfg_ctx.pending || g_cfg_ctx.reload_pending ||
         g_cfg_ctx.test_pending != CONFIG_TEST_NONE || g_cfg_ctx.test_running ||
         !status->saved_valid || status->active_slot != CONFIG_SLOT_ID_B ||
@@ -442,6 +380,107 @@ rt_err_t config_service_request_test(config_test_case_t test, uint32_t *id)
 
     rt_mutex_release(&g_cfg_lock);
 
+    *id = request_id;
+    (void)rt_event_send(&g_cfg_event, CFG_EVENT_WORK);
+    return RT_EOK;
+}
+
+/*
+ * 登记一次提交前复位或真实空间不足测试。
+ * 锁内保留当前活动记录和请求 ID。Flash 与文件操作由 cfgwork 执行。
+ */
+rt_err_t config_service_request_storage_test(config_test_case_t test,
+                                            uint32_t confirmed_start,
+                                            uint32_t *id)
+{
+    const config_service_status_t *status = &g_cfg_ctx.status;
+    config_backend_t expected;
+    bool ipc_ready;
+    uint32_t request_id;
+    rt_err_t rc;
+
+    if (id == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+
+    switch (test)
+    {
+        case CONFIG_TEST_RAM_SPACE:
+            if (confirmed_start != 0u)
+            {
+                return -RT_EINVAL;
+            }
+            expected = CONFIG_BACKEND_RAM;
+            break;
+
+        case CONFIG_TEST_NOR_CUT_BEFORE_OPEN:
+            expected = CONFIG_BACKEND_NOR;
+            break;
+
+#if WATCH_CONFIG_TEST_NOR_SPACE
+        case CONFIG_TEST_NOR_SPACE:
+            expected = CONFIG_BACKEND_NOR;
+            break;
+#endif
+
+        default:
+            return -RT_EINVAL;
+    }
+
+    if (expected == CONFIG_BACKEND_NOR &&
+        (confirmed_start != CONFIG_TEST_NOR_START ||
+         confirmed_start != WATCH_CFG_REGION_START_ADDR))
+    {
+        return -RT_EINVAL;
+    }
+
+    rt_enter_critical();
+    ipc_ready = g_cfg_ipc_ready;
+    rt_exit_critical();
+    if (!ipc_ready)
+    {
+        return -RT_EBUSY;
+    }
+
+    rc = rt_mutex_take(&g_cfg_lock, RT_WAITING_FOREVER);
+    if (rc != RT_EOK)
+    {
+        return rc;
+    }
+
+    if (status->backend != expected ||
+        status->phase != CONFIG_SERVICE_READY ||
+        !status->saved_valid || status->active_schema != CONFIG_SCHEMA_V1 ||
+        (status->active_slot != CONFIG_SLOT_ID_A &&
+         status->active_slot != CONFIG_SLOT_ID_B) ||
+        status->dirty || status->committing ||
+        status->init_pending || status->migration_pending ||
+        g_cfg_ctx.pending || g_cfg_ctx.reload_pending ||
+        g_cfg_ctx.test_pending != CONFIG_TEST_NONE || g_cfg_ctx.test_running ||
+        (expected == CONFIG_BACKEND_NOR &&
+         (status->nor_diag.probe_stage != CONFIG_NOR_STAGE_READY ||
+          status->nor_diag.probe_rc != 0 ||
+          !status->nor_diag.mount_attempted ||
+          status->nor_diag.mount_rc != 0)))
+    {
+        (void)rt_mutex_release(&g_cfg_lock);
+        return -RT_EBUSY;
+    }
+
+    request_id = g_cfg_ctx.test_status.id + UINT32_C(1);
+    g_cfg_ctx.test_status = (config_test_status_t)
+    {
+        .test = test,
+        .id = request_id,
+        .confirmed_start = confirmed_start,
+        .before_slot = status->active_slot,
+        .before_sequence = status->active_sequence,
+        .before_values = status->saved
+    };
+    g_cfg_ctx.test_pending = test;
+
+    (void)rt_mutex_release(&g_cfg_lock);
     *id = request_id;
     (void)rt_event_send(&g_cfg_event, CFG_EVENT_WORK);
     return RT_EOK;
@@ -497,6 +536,10 @@ static void config_worker_fill_job_locked(config_job_t *job)
 
     job->values = status->desired;
     job->generation = status->desired_generation;
+    job->is_migration = status->migration_pending;
+    job->test_case = CONFIG_TEST_NONE;
+    job->test_id = 0u;
+    job->expected_generation = 0u;
 
     if (status->active_slot == CONFIG_SLOT_ID_NONE)
     {
@@ -562,6 +605,291 @@ static int config_worker_test_ram_fallback(config_test_case_t test)
 
     return 0;
 }
+
+/*
+ * 简介：安装并验证 RAM 试件，必要时绑定一笔后续提交。
+ * 说明：由 cfgwork 独占执行。等待提交期间继续占用测试单槽。
+ */
+static int config_worker_test_compat(config_test_status_t *test)
+{
+    config_service_status_t cfg;
+    config_values_t expected = config_values_defaults();
+    bool selected_a;
+    int rc;
+
+    rc = config_store_test_install_ram_fixture(test->test);
+    if (rc != 0)
+    {
+        return rc;
+    }
+
+    if (test->test != CONFIG_TEST_RAM_NOSPC)
+    {
+        // 正常加载负责选槽；选中 V0 时也由它登记迁移。
+        config_worker_load(CONFIG_BACKEND_RAM, true, false, CONFIG_TEST_NONE);
+    }
+
+    rc = config_service_get_status(&cfg);
+    if (rc != RT_EOK)
+    {
+        return rc;
+    }
+
+    test->loaded_valid = true;
+    test->loaded_phase = cfg.phase;
+    test->loaded_reason = cfg.load_reason;
+    test->loaded_slot = cfg.active_slot;
+    test->loaded_a_state = cfg.slot_a_state;
+    test->loaded_b_state = cfg.slot_b_state;
+    test->loaded_saved_valid = cfg.saved_valid;
+    test->loaded_schema = cfg.active_schema;
+    test->loaded_sequence = cfg.active_sequence;
+
+    selected_a = cfg.saved_valid &&
+                 cfg.active_slot == CONFIG_SLOT_ID_A &&
+                 cfg.slot_a_state == CONFIG_SLOT_VALID &&
+                 cfg.active_schema == CONFIG_SCHEMA_V1 &&
+                 cfg.active_sequence == UINT32_C(1) &&
+                 cfg.saved.brightness_pct == UINT8_C(50) &&
+                 config_values_equal(&cfg.desired, &cfg.saved);
+
+    switch (test->test)
+    {
+    case CONFIG_TEST_RAM_RANGE:
+        if (!selected_a || cfg.phase != CONFIG_SERVICE_READY ||
+            cfg.slot_b_state != CONFIG_SLOT_CORRUPT || cfg.save_pending)
+        {
+            return LFS_ERR_CORRUPT;
+        }
+        break;
+
+    case CONFIG_TEST_RAM_FUTURE_PAIR:
+        if (!selected_a || cfg.phase != CONFIG_SERVICE_READ_ONLY ||
+            cfg.load_reason != CONFIG_CHOICE_READ_ONLY ||
+            cfg.slot_b_state != CONFIG_SLOT_UNSUPPORTED_SCHEMA ||
+            cfg.save_pending)
+        {
+            return LFS_ERR_CORRUPT;
+        }
+        break;
+
+    case CONFIG_TEST_RAM_FUTURE_ONLY:
+        if (cfg.phase != CONFIG_SERVICE_READ_ONLY ||
+            cfg.load_reason != CONFIG_CHOICE_READ_ONLY ||
+            cfg.active_slot != CONFIG_SLOT_ID_NONE || cfg.saved_valid ||
+            cfg.slot_a_state != CONFIG_SLOT_EMPTY ||
+            cfg.slot_b_state != CONFIG_SLOT_UNSUPPORTED_SCHEMA ||
+            cfg.save_pending || !config_values_equal(&cfg.desired, &expected))
+        {
+            return LFS_ERR_CORRUPT;
+        }
+        break;
+
+    case CONFIG_TEST_RAM_LEGACY:
+    case CONFIG_TEST_RAM_LEGACY_NOSPC:
+        expected.brightness_pct = UINT8_C(60);
+        expected.motion_enabled = 0u;
+
+        if (cfg.phase != CONFIG_SERVICE_READY || !cfg.saved_valid ||
+            cfg.active_slot != CONFIG_SLOT_ID_B ||
+            cfg.slot_b_state != CONFIG_SLOT_VALID ||
+            cfg.active_schema != CONFIG_SCHEMA_V0 ||
+            cfg.active_sequence != UINT32_C(2) ||
+            !cfg.migration_pending || !cfg.save_pending ||
+            !config_values_equal(&cfg.saved, &expected) ||
+            !config_values_equal(&cfg.desired, &expected))
+        {
+            return LFS_ERR_CORRUPT;
+        }
+
+        // 单个 cfgwork 会先发布此绑定，再进入下一轮取件。
+        test->generation = cfg.desired_generation;
+        test->awaiting_commit = true;
+        return 0;
+
+    case CONFIG_TEST_RAM_NOSPC:
+    {
+        rt_tick_t now;
+        config_service_status_t *status = &g_cfg_ctx.status;
+
+        rc = rt_mutex_take(&g_cfg_lock, RT_WAITING_FOREVER);
+        if (rc != RT_EOK)
+        {
+            return rc;
+        }
+
+        // 基线已由文件层核对。排一笔普通 A/3 提交以测试 open 前失败。
+        now = rt_tick_get();
+        status->desired = status->saved;
+        status->desired.brightness_pct = UINT8_C(50);
+        ++status->desired_generation;
+        status->dirty = true;
+        g_cfg_ctx.pending = true;
+        g_cfg_ctx.pending_since = now;
+        g_cfg_ctx.last_change = now;
+
+        test->generation = status->desired_generation;
+        test->awaiting_commit = true;
+        (void)rt_mutex_release(&g_cfg_lock);
+        return 0;
+    }
+
+    default:
+        return LFS_ERR_INVAL;
+    }
+
+    rc = config_store_test_verify_ram_fixture(test->test);
+    test->fixture_b_verified = (rc == 0);
+    return rc;
+}
+/*
+ * 确认读出的活动记录仍是受理测试时的 V1 记录。
+ */
+static bool config_test_active_matches(const config_test_status_t *test,
+                                       const config_record_t *record)
+{
+    return record->state == CONFIG_SLOT_VALID &&
+           record->schema == CONFIG_SCHEMA_V1 &&
+           record->sequence == test->before_sequence &&
+           config_values_equal(&record->values, &test->before_values);
+}
+
+/*
+ * 准备一笔由测试 ID 持有的提交。复用正常取件和目标槽选择。
+ * 所有可能失败的读盘检查都在登记待办前完成。
+ */
+static int config_worker_prepare_cut(config_test_status_t *test)
+{
+    config_service_status_t *status = &g_cfg_ctx.status;
+    config_record_t before;
+    rt_tick_t now;
+    int rc;
+
+    rc = config_store_test_check_nor(test->confirmed_start);
+    if (rc != 0)
+    {
+        return rc;
+    }
+
+    before = config_store_read_slot(test->before_slot, &rc);
+    if (rc != 0)
+    {
+        return rc;
+    }
+    if (!config_test_active_matches(test, &before))
+    {
+        return LFS_ERR_CORRUPT;
+    }
+
+    rc = rt_mutex_take(&g_cfg_lock, RT_WAITING_FOREVER);
+    if (rc != RT_EOK)
+    {
+        return rc;
+    }
+
+    if (!g_cfg_ctx.test_running || g_cfg_ctx.test_status.id != test->id ||
+        g_cfg_ctx.test_status.test != test->test ||
+        status->backend != CONFIG_BACKEND_NOR ||
+        status->phase != CONFIG_SERVICE_READY ||
+        status->dirty || status->committing || g_cfg_ctx.pending ||
+        !status->saved_valid || status->active_schema != CONFIG_SCHEMA_V1 ||
+        status->active_slot != test->before_slot ||
+        status->active_sequence != test->before_sequence ||
+        !config_values_equal(&status->saved, &before.values))
+    {
+        (void)rt_mutex_release(&g_cfg_lock);
+        return -RT_EBUSY;
+    }
+
+    // 制作一个可辨认的新目标。旧槽和已保存快照继续保留。
+    status->desired = before.values;
+    if (status->desired.brightness_pct == CONFIG_BRIGHTNESS_MAX_PCT)
+    {
+        --status->desired.brightness_pct;
+    }
+    else
+    {
+        ++status->desired.brightness_pct;
+    }
+
+    ++status->desired_generation;
+    status->dirty = true;
+    now = rt_tick_get();
+    g_cfg_ctx.pending = true;
+    g_cfg_ctx.pending_since = now;
+    g_cfg_ctx.last_change = now;
+    test->generation = status->desired_generation;
+    test->awaiting_commit = true;
+
+    (void)rt_mutex_release(&g_cfg_lock);
+    return 0;
+}
+
+/*
+ * 通过固定文件制造真实 ENOSPC，再确认 A/B 没有变化。
+ * 仅接受可完整校验的 V1/V0 记录或已明确不存在的槽作为基线。
+ */
+static int config_worker_test_space(config_test_status_t *test)
+{
+    const config_slot_id_t slots[] = {CONFIG_SLOT_ID_A, CONFIG_SLOT_ID_B};
+    config_record_t before[2];
+    config_record_t after;
+    size_t active_index = (test->before_slot == CONFIG_SLOT_ID_A) ? 0u : 1u;
+    int rc;
+    int read_rc;
+
+    for (size_t i = 0u; i < 2u; ++i)
+    {
+        before[i] = config_store_read_slot(slots[i], &read_rc);
+        if (read_rc != 0)
+        {
+            return read_rc;
+        }
+        if (before[i].state != CONFIG_SLOT_VALID &&
+            before[i].state != CONFIG_SLOT_EMPTY)
+        {
+            return LFS_ERR_CORRUPT;
+        }
+    }
+
+    if (!config_test_active_matches(test, &before[active_index]))
+    {
+        return LFS_ERR_CORRUPT;
+    }
+
+#if WATCH_CONFIG_TEST_NOR_SPACE
+    if (test->test == CONFIG_TEST_NOR_SPACE)
+    {
+        rc = config_store_test_nor_space(test->confirmed_start, &test->space);
+    }
+    else
+#endif
+    {
+        rc = config_store_test_ram_space(&test->space);
+    }
+
+    // 填充返回错误时仍复查两个槽，保留真实的清理与读回结果。
+    test->space_ab_checked = true;
+    test->space_ab_ok = true;
+    for (size_t i = 0u; i < 2u; ++i)
+    {
+        after = config_store_read_slot(slots[i], &read_rc);
+        if (read_rc != 0 || after.state != before[i].state ||
+            (after.state == CONFIG_SLOT_VALID &&
+             (after.schema != before[i].schema ||
+              after.sequence != before[i].sequence ||
+              !config_values_equal(&after.values, &before[i].values))))
+        {
+            test->space_ab_ok = false;
+            if (rc == 0)
+            {
+                rc = (read_rc != 0) ? read_rc : LFS_ERR_CORRUPT;
+            }
+        }
+    }
+
+    return rc;
+}
 /*
  * 简介：领取并执行一笔待办测试，再发布测试终态。
  * 输入：无。
@@ -599,6 +927,24 @@ static bool config_worker_process_test(void)
         case CONFIG_TEST_RAM_WRITE_FAIL:
             test_status.rc = config_worker_test_ram_write_fail(&test_status);
             break;
+        case CONFIG_TEST_RAM_RANGE:
+        case CONFIG_TEST_RAM_LEGACY:
+        case CONFIG_TEST_RAM_FUTURE_PAIR:
+        case CONFIG_TEST_RAM_FUTURE_ONLY:
+        case CONFIG_TEST_RAM_NOSPC:
+        case CONFIG_TEST_RAM_LEGACY_NOSPC:
+            test_status.rc = config_worker_test_compat(&test_status);
+            break;
+        case CONFIG_TEST_NOR_CUT_BEFORE_OPEN:
+            test_status.rc = config_worker_prepare_cut(&test_status);
+            break;
+
+        case CONFIG_TEST_RAM_SPACE:
+        #if WATCH_CONFIG_TEST_NOR_SPACE
+        case CONFIG_TEST_NOR_SPACE:
+        #endif
+            test_status.rc = config_worker_test_space(&test_status);
+            break;
 
         default:
             test_status.rc = -RT_EINVAL;
@@ -609,19 +955,39 @@ static bool config_worker_process_test(void)
 
     if (rt_mutex_take(&g_cfg_lock, RT_WAITING_FOREVER) == RT_EOK)
     {
-        // 试件制作失败时 B 可能已经变化。回退不符合预期时也冻结服务。
-        // 原错误留在 test_status.rc，实际加载错误仍由 load_error 表达。
-        if (test_status.rc != 0 &&
-            (test_status.test == CONFIG_TEST_RAM_CRC ||
-             test_status.test == CONFIG_TEST_RAM_TRUNC))
+        if (test_status.rc != 0)
         {
-            g_cfg_ctx.status.phase = CONFIG_SERVICE_FAULT;
+            test_status.awaiting_commit = false;
+
+            if (config_test_is_compat_case(test_status.test) ||
+                test_status.test == CONFIG_TEST_RAM_CRC ||
+                test_status.test == CONFIG_TEST_RAM_TRUNC)
+            {
+                // 试件可能已改写，或加载已经登记迁移。冻结剩余自动保存。
+                g_cfg_ctx.status.phase = CONFIG_SERVICE_FAULT;
+                g_cfg_ctx.pending = false;
+            }
         }
 
-        // 先发布原 id 对应的终态，再释放单槽，普通请求随后才能重新受理。
+        /* 放在发布 test_status.done 之前，此时已持有 g_cfg_lock。 */
+        if ((test_status.test == CONFIG_TEST_RAM_SPACE ||
+            test_status.test == CONFIG_TEST_NOR_SPACE) &&
+            ((test_status.space.cleanup_required &&
+            !test_status.space.cleanup_verified) ||
+            (test_status.space_ab_checked && !test_status.space_ab_ok) ||
+            test_status.space.blocks_before < 0 ||
+            test_status.space.blocks_after < 0))
+        {
+            // 保留已保存值和错误报告，冻结后续普通保存。
+            g_cfg_ctx.status.phase = CONFIG_SERVICE_FAULT;
+            g_cfg_ctx.pending = false;
+        }
+
+        test_status.done = !test_status.awaiting_commit;
         g_cfg_ctx.test_status = test_status;
-        g_cfg_ctx.test_running = false;
-        rt_mutex_release(&g_cfg_lock);
+        g_cfg_ctx.test_running = !test_status.done;
+
+        (void)rt_mutex_release(&g_cfg_lock);
     }
 
     return true;
@@ -733,6 +1099,239 @@ static int config_worker_test_ram_write_fail(config_test_status_t *test_status)
 
     return 0;
 }
+// 第四批 B 的六个编号连续追加。任务 08 编号沿用原值。
+static bool config_test_is_compat_case(config_test_case_t test)
+{
+    return test >= CONFIG_TEST_RAM_RANGE &&
+           test <= CONFIG_TEST_RAM_LEGACY_NOSPC;
+}
+
+/*
+ * 简介：复核测试提交后的服务状态和原 B 文件。
+ * 说明：在文件层重挂载，服务快照保留已发布的提交终态。
+ */
+static int config_worker_verify_compat_commit(config_test_status_t *test)
+{
+    config_service_status_t cfg;
+    config_values_t expected = config_values_defaults();
+    const bool legacy = test->test != CONFIG_TEST_RAM_NOSPC;
+    int rc;
+
+    test->readback_attempted = true;
+    test->readback_rc = config_store_remount_ram();
+
+    if (test->readback_rc == 0)
+    {
+        test->readback_b =
+            config_store_read_slot(CONFIG_SLOT_ID_B, &test->readback_rc);
+    }
+    if (test->readback_rc == 0)
+    {
+        test->readback_rc = config_store_test_verify_ram_fixture(test->test);
+    }
+
+    test->fixture_b_verified = (test->readback_rc == 0);
+    if (test->readback_rc != 0)
+    {
+        return test->readback_rc;
+    }
+
+    expected.brightness_pct = UINT8_C(60);
+    if (legacy)
+    {
+        expected.motion_enabled = 0u;
+    }
+
+    if (test->readback_b.state != CONFIG_SLOT_VALID ||
+        test->readback_b.schema != (legacy ? CONFIG_SCHEMA_V0 : CONFIG_SCHEMA_V1) ||
+        test->readback_b.sequence != UINT32_C(2) ||
+        !config_values_equal(&test->readback_b.values, &expected))
+    {
+        return LFS_ERR_CORRUPT;
+    }
+
+    rc = config_service_get_status(&cfg);
+    if (rc != RT_EOK)
+    {
+        return rc;
+    }
+    if (cfg.result_generation != test->generation || !cfg.saved_valid ||
+        cfg.committing || cfg.save_pending ||
+        !config_values_equal(&cfg.saved, &expected))
+    {
+        return LFS_ERR_CORRUPT;
+    }
+
+    if (test->test == CONFIG_TEST_RAM_LEGACY)
+    {
+        if (test->commit.error != 0)
+        {
+            return test->commit.error;
+        }
+
+        return (test->commit.stage == CONFIG_COMMIT_DONE &&
+                cfg.phase == CONFIG_SERVICE_READY && !cfg.dirty &&
+                !cfg.migration_pending && cfg.active_slot == CONFIG_SLOT_ID_A &&
+                cfg.active_schema == CONFIG_SCHEMA_V1 &&
+                cfg.active_sequence == UINT32_C(3) &&
+                cfg.saved_generation == test->generation)
+             ? 0 : LFS_ERR_CORRUPT;
+    }
+
+    return (test->nospc_injected &&
+            test->commit.stage == CONFIG_COMMIT_OPEN &&
+            test->commit.error == LFS_ERR_NOSPC &&
+            !test->commit.storage_touched &&
+            cfg.phase == CONFIG_SERVICE_FAULT && cfg.dirty &&
+            cfg.active_slot == CONFIG_SLOT_ID_B &&
+            cfg.active_sequence == UINT32_C(2) &&
+            cfg.active_schema == (legacy ? CONFIG_SCHEMA_V0 : CONFIG_SCHEMA_V1) &&
+            cfg.migration_pending == legacy)
+         ? 0 : LFS_ERR_CORRUPT;
+}
+
+/*
+ * 简介：执行已取件的测试提交，并在盘面复核后释放单槽。
+ * 说明：ENOSPC 在打开目标文件之前合成，仍调用正常的提交终态处理。
+ */
+static void config_worker_run_compat_commit(config_backend_t backend,
+                                            const config_job_t *job)
+{
+    config_test_status_t test;
+    config_commit_result_t result =
+    {
+        .stage = CONFIG_COMMIT_OPEN,
+        .error = LFS_ERR_INVAL
+    };
+    const bool inject = job->test_case == CONFIG_TEST_RAM_NOSPC ||
+                        job->test_case == CONFIG_TEST_RAM_LEGACY_NOSPC;
+    const bool migration = job->test_case == CONFIG_TEST_RAM_LEGACY ||
+                           job->test_case == CONFIG_TEST_RAM_LEGACY_NOSPC;
+    bool same_test;
+    bool valid_job;
+    int rc;
+
+    rc = config_service_get_test_status(&test);
+    same_test = rc == RT_EOK && !test.done &&
+                test.id == job->test_id && test.test == job->test_case;
+
+    valid_job = same_test && !test.awaiting_commit &&
+                backend == CONFIG_BACKEND_RAM && (inject || migration) &&
+                test.generation == job->expected_generation &&
+                job->generation == job->expected_generation &&
+                job->target == CONFIG_SLOT_ID_A &&
+                job->sequence == UINT32_C(3) &&
+                job->is_migration == migration;
+
+    if (valid_job && inject)
+    {
+        test.nospc_injected = true;
+        result.error = LFS_ERR_NOSPC;
+        // storage_touched 保持 false，本作业没有打开 A。
+    }
+    else if (valid_job)
+    {
+        result = config_store_commit(job->target, &job->values, job->sequence);
+    }
+
+    config_worker_finish(job, result);
+
+    if (same_test)
+    {
+        test.commit = result;
+        test.rc = valid_job ? config_worker_verify_compat_commit(&test)
+                            : LFS_ERR_INVAL;
+        test.done = true;
+    }
+
+    if (rt_mutex_take(&g_cfg_lock, RT_WAITING_FOREVER) != RT_EOK)
+    {
+        return;
+    }
+
+    if (g_cfg_ctx.test_running &&
+        g_cfg_ctx.test_status.id == job->test_id &&
+        g_cfg_ctx.test_status.test == job->test_case)
+    {
+        if (same_test)
+        {
+            g_cfg_ctx.test_status = test;
+        }
+        else
+        {
+            // 取得测试证据失败时结案为失败，归属仍是原测试 ID。
+            g_cfg_ctx.test_status.commit = result;
+            g_cfg_ctx.test_status.rc = LFS_ERR_INVAL;
+            g_cfg_ctx.test_status.awaiting_commit = false;
+            g_cfg_ctx.test_status.done = true;
+        }
+        g_cfg_ctx.test_running = false;
+    }
+
+    if (!same_test || test.rc != 0)
+    {
+        g_cfg_ctx.status.phase = CONFIG_SERVICE_FAULT;
+        g_cfg_ctx.pending = false;
+    }
+
+    (void)rt_mutex_release(&g_cfg_lock);
+}
+
+#if WATCH_CONFIG_TEST_ENABLE
+/*
+ * 简介：在专属诊断作业打开目标文件前请求一次软件复位。
+ * 输入：job 为 cfgwork 已取出的不可变作业。
+ * 返回值：身份核对失败或复位请求返回后仍能执行时，返回负错误。
+ * 说明：仅由复位用例分支调用。先校验身份，解锁后打印和复位。
+ */
+static rt_err_t config_worker_test_cut_before_open(const config_job_t *job)
+{
+    const config_test_status_t *test = &g_cfg_ctx.test_status;
+    const config_service_status_t *status = &g_cfg_ctx.status;
+    config_slot_id_t expected_target;
+    bool matched;
+    rt_err_t rc;
+
+    rc = rt_mutex_take(&g_cfg_lock, RT_WAITING_FOREVER);
+    if (rc != RT_EOK)
+    {
+        return rc;
+    }
+
+    expected_target = (test->before_slot == CONFIG_SLOT_ID_A)
+                    ? CONFIG_SLOT_ID_B : CONFIG_SLOT_ID_A;
+
+    // take_job() 已消费 awaiting_commit，单槽仍归本次测试持有。
+    matched = g_cfg_ctx.test_running &&
+              !test->awaiting_commit &&
+              test->test == CONFIG_TEST_NOR_CUT_BEFORE_OPEN &&
+              job->test_case == test->test &&
+              job->test_id == test->id &&
+              job->generation == test->generation &&
+              job->expected_generation == test->generation &&
+              status->backend == CONFIG_BACKEND_NOR &&
+              status->phase == CONFIG_SERVICE_READY &&
+              status->committing && status->saved_valid &&
+              status->active_slot == test->before_slot &&
+              status->active_sequence == test->before_sequence &&
+              job->target == expected_target &&
+              job->sequence == test->before_sequence + UINT32_C(1);
+
+    (void)rt_mutex_release(&g_cfg_lock);
+    if (!matched)
+    {
+        return -RT_EINVAL;
+    }
+
+    rt_kprintf("[CFG][TEST] BEFORE_OPEN id=%u gen=%u target=%u seq=%u\n",
+               (unsigned int)job->test_id,
+               (unsigned int)job->generation,
+               (unsigned int)job->target,
+               (unsigned int)job->sequence);
+    rt_hw_cpu_reset();
+    return -RT_EIO;
+}
+#endif
 #endif
 
 /* ------------------------------------------------------------ 私有函数 ------------------------------------------------------------ */
@@ -980,8 +1579,28 @@ static void config_worker_load(config_backend_t backend, bool reload, bool after
             {
                 loaded.active_slot = choice.slot;
                 loaded.active_sequence = choice.sequence;
+                loaded.active_schema = choice.schema;
                 loaded.saved = choice.values;
                 loaded.saved_valid = true;
+            }
+        }
+    }
+
+    if (rc == 0 && backend == CONFIG_BACKEND_NOR)
+    {
+        int clean_rc = config_store_check_space_clean();
+
+        if (clean_rc != 0)
+        {
+            // 保留已选中配置。卷存在残留或查询失败时禁止保存和迁移。
+            if (loaded.phase == CONFIG_SERVICE_READY)
+            {
+                loaded.phase = CONFIG_SERVICE_READ_ONLY;
+            }
+
+            if (loaded.load_error == 0)
+            {
+                loaded.load_error = clean_rc;
             }
         }
     }
@@ -999,32 +1618,33 @@ static void config_worker_load(config_backend_t backend, bool reload, bool after
     loaded.init_attempted = g_cfg_ctx.status.init_attempted;
     loaded.init_rc = g_cfg_ctx.status.init_rc;
 
+    config_schedule_migration_locked(&loaded, rt_tick_get());
     g_cfg_ctx.status = loaded;
     rt_mutex_release(&g_cfg_lock);
 }
 
 /*
- * 简介：在期限满足时取出一个不可变的提交快照。
- * 输入：now 为当前 tick；job 为可写、非空的输出。
- * 返回值：取到提交任务时返回 true。
- * 说明：短锁内完成选择、快照复制及 committing 发布。
+ * 简介：期限到达时取出提交快照，否则计算本轮允许等待的 tick 数。
+ * 输入：job 为作业输出，wait_ticks 为等待时长输出，两者均非空。
+ * 返回值：成功取件返回 true，其余情况返回 false。
+ * 说明：配置 worker 调用。待办状态和计时在 g_cfg_lock 内检查。
  */
-static bool config_worker_take_job(rt_tick_t now, config_job_t *job)
+static bool config_worker_take_job(config_job_t *job, rt_tick_t *wait_ticks)
 {
     config_service_status_t *status = &g_cfg_ctx.status;
     const rt_tick_t quiet_ticks = rt_tick_from_millisecond(CFG_QUIET_MS);
     const rt_tick_t max_delay_ticks = rt_tick_from_millisecond(CFG_MAX_DELAY_MS);
-    const rt_tick_t tick_max = (rt_tick_t)-1;
-    const rt_tick_t max_forward_ticks = tick_max / 2u;
+    rt_tick_t now;
     rt_tick_t quiet_elapsed;
     rt_tick_t pending_elapsed;
-    bool quiet_due;
-    bool max_delay_due;
 
-    if (job == RT_NULL)
+    if (job == RT_NULL || wait_ticks == RT_NULL)
     {
         return false;
     }
+
+    // 没有可取的待办时，沿用原来的兜底等待。
+    *wait_ticks = rt_tick_from_millisecond(CFG_WAKE_FALLBACK_MS);
 
     if (rt_mutex_take(&g_cfg_lock, RT_WAITING_FOREVER) != RT_EOK)
     {
@@ -1040,19 +1660,27 @@ static bool config_worker_take_job(rt_tick_t now, config_job_t *job)
         return false;
     }
 
-    // 用无符号差计算经过的 tick，允许 tick 计数跨过最大值后回绕。
+    // 在锁内采样，与登记待办时使用的时间戳保持一致。
+    // 使用无符号差计算经过的 tick，覆盖短时计时跨 tick 回绕。
+    now = rt_tick_get();
     quiet_elapsed = (rt_tick_t)(now - g_cfg_ctx.last_change);
     pending_elapsed = (rt_tick_t)(now - g_cfg_ctx.pending_since);
 
-    // now 是调用方在加锁前采样的。若其他线程随后登记了新时间，
-    // 旧 now 减去新时间会得到很大的无符号差。半圈判断可排除这种情况。
-    quiet_due = quiet_elapsed <= max_forward_ticks &&
-                quiet_elapsed >= quiet_ticks;
-    max_delay_due = pending_elapsed <= max_forward_ticks &&
-                    pending_elapsed >= max_delay_ticks;
-
-    if (!quiet_due && !max_delay_due)
+    if (quiet_elapsed < quiet_ticks && pending_elapsed < max_delay_ticks)
     {
+        // 两项均未到期，此时做减法不会下溢。
+        const rt_tick_t quiet_left = quiet_ticks - quiet_elapsed;
+        const rt_tick_t max_delay_left = max_delay_ticks - pending_elapsed;
+
+        if (quiet_left < *wait_ticks)
+        {
+            *wait_ticks = quiet_left;
+        }
+        if (max_delay_left < *wait_ticks)
+        {
+            *wait_ticks = max_delay_left;
+        }
+
         rt_mutex_release(&g_cfg_lock);
         return false;
     }
@@ -1060,6 +1688,7 @@ static bool config_worker_take_job(rt_tick_t now, config_job_t *job)
     // 固定本次提交的完整值和请求代际。后续请求可以继续更新 desired。
     job->values = status->desired;
     job->generation = status->desired_generation;
+    job->is_migration = status->migration_pending;
 
     if (status->active_slot == CONFIG_SLOT_ID_NONE)
     {
@@ -1076,9 +1705,33 @@ static bool config_worker_take_job(rt_tick_t now, config_job_t *job)
         job->sequence = status->active_sequence + UINT32_C(1);
     }
 
+    // 记录普通保存成功取件，以及本批从首次待办起算的等待时间。
+    config_save_count_inc(&g_cfg_ctx.save_stats.commit_taken);
+
+    if (pending_elapsed > g_cfg_ctx.save_stats.max_pending_age_ticks)
+    {
+        g_cfg_ctx.save_stats.max_pending_age_ticks = pending_elapsed;
+    }
+
     // 本批已被取走，释放待办槽。dirty 留给 finish() 根据提交结果和代际处理。
     g_cfg_ctx.pending = false;
     status->committing = true;
+
+#if WATCH_CONFIG_TEST_ENABLE
+    job->test_case = CONFIG_TEST_NONE;
+    job->test_id = 0u;
+    job->expected_generation = 0u;
+
+    if (g_cfg_ctx.test_running && g_cfg_ctx.test_status.awaiting_commit)
+    {
+        job->test_case = g_cfg_ctx.test_status.test;
+        job->test_id = g_cfg_ctx.test_status.id;
+        job->expected_generation = g_cfg_ctx.test_status.generation;
+
+        // 只有本次领取获得测试身份，测试单槽继续保持占用。
+        g_cfg_ctx.test_status.awaiting_commit = false;
+    }
+#endif
 
     rt_mutex_release(&g_cfg_lock);
     return true;
@@ -1112,6 +1765,8 @@ static void config_worker_finish(const config_job_t *job, config_commit_result_t
         status->saved_generation = job->generation;
         status->active_slot = job->target;
         status->active_sequence = job->sequence;
+        status->active_schema = CONFIG_SCHEMA_V1;
+        status->migration_pending = false;
 
         if (job->target == CONFIG_SLOT_ID_A)
         {
@@ -1137,7 +1792,8 @@ static void config_worker_finish(const config_job_t *job, config_commit_result_t
         // 提交失败，保留上一份已确认副本和当前 RAM 目标。
         status->dirty = true;
 
-        if (status->backend == CONFIG_BACKEND_NOR || result.storage_touched)
+        if (job->is_migration || status->backend == CONFIG_BACKEND_NOR ||
+            result.error == LFS_ERR_NOSPC || result.storage_touched)
         {
             // 冻结后续自动保存。首错和关闭错误已记录在 last_commit。
             status->phase = CONFIG_SERVICE_FAULT;
@@ -1149,6 +1805,300 @@ static void config_worker_finish(const config_job_t *job, config_commit_result_t
 }
 
 /*
+ * 简介：按指定等待策略复制配置服务的一致快照。
+ * 输入：out 为调用者提供的非空输出缓冲；wait_ticks 为互斥锁等待参数。
+ * 返回值：成功返回 RT_EOK；参数错误或互斥锁操作失败时返回相应错误。
+ * 说明：配置 IPC 就绪前返回 STOPPED 和默认值。就绪后在锁内整体复制。
+ */
+static rt_err_t config_service_copy_status(config_service_status_t *out, rt_int32_t wait_ticks)
+{
+    bool ipc_ready;
+    rt_err_t rc;
+
+    if (out == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+
+    // 在单核 HCPU 的线程上下文中，短暂锁住调度读取启动标志。
+    // 启动入口也在同样的临界区内发布该标志。
+    rt_enter_critical();
+    ipc_ready = g_cfg_ipc_ready;
+    rt_exit_critical();
+
+    if (!ipc_ready)
+    {
+        // 默认值可作为运行目标使用。其余字段零初始化，
+        // saved_valid 为 false，表示还没有已确认的已保存配置。
+        *out = (config_service_status_t)
+        {
+            .phase = CONFIG_SERVICE_STOPPED,
+            .active_slot = CONFIG_SLOT_ID_NONE,
+            .desired = config_values_defaults()
+        };
+
+        return RT_EOK;
+    }
+
+    rc = rt_mutex_take(&g_cfg_lock, wait_ticks);
+    if (rc != RT_EOK)
+    {
+        return rc;
+    }
+
+    // 整体复制，确保配置值、代际和最近提交结果来自同一次快照。
+    *out = g_cfg_ctx.status;
+    // 让取件状态与配置值来自同一次加锁读取。
+    out->save_pending = g_cfg_ctx.pending;
+    out->save_stats = g_cfg_ctx.save_stats;
+
+    return rt_mutex_release(&g_cfg_lock);
+}
+
+/*
+ * 简介：把一条设置动作应用到配置候选副本。
+ * 输入：action 为设置动作，candidate 为调用者持有的可写副本。
+ * 返回值：成功返回 RT_EOK，动作或指针非法返回 -RT_EINVAL。
+ * 说明：只修改动作对应的字段。亮度先用 int 运算，
+ *       夹紧到合法范围后再写回 uint8_t 字段。
+ */
+static rt_err_t config_apply_edit(config_edit_action_t action, config_values_t *candidate)
+{
+    static const uint32_t screen_off_steps_s[] =
+    {
+        0U, 15U, 30U, 60U, 120U, 300U
+    };
+    int brightness;
+
+    if (candidate == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+
+    switch (action)
+    {
+        case CONFIG_EDIT_BRIGHTNESS_DOWN:
+        case CONFIG_EDIT_BRIGHTNESS_UP:
+            brightness = (int)candidate->brightness_pct;
+            brightness += (action == CONFIG_EDIT_BRIGHTNESS_UP)
+                        ? CFG_EDIT_BRIGHTNESS_STEP_PCT
+                        : -CFG_EDIT_BRIGHTNESS_STEP_PCT;
+
+            if (brightness < (int)CONFIG_BRIGHTNESS_MIN_PCT)
+            {
+                brightness = (int)CONFIG_BRIGHTNESS_MIN_PCT;
+            }
+            else if (brightness > (int)CONFIG_BRIGHTNESS_MAX_PCT)
+            {
+                brightness = (int)CONFIG_BRIGHTNESS_MAX_PCT;
+            }
+
+            candidate->brightness_pct = (uint8_t)brightness;
+            return RT_EOK;
+
+        case CONFIG_EDIT_TOGGLE_AUTO:
+            candidate->auto_brightness ^= UINT8_C(1);
+            return RT_EOK;
+
+        case CONFIG_EDIT_TOGGLE_OVERRIDE:
+            candidate->manual_override ^= UINT8_C(1);
+            return RT_EOK;
+
+        case CONFIG_EDIT_CYCLE_SCREEN_OFF:
+            /*
+            * 取第一个严格大于当前值的档位。
+            * 例如旧配置中保存了 45 秒，下次编辑会选到 60 秒。
+            */
+            for (size_t i = 0U;
+                i < sizeof(screen_off_steps_s) / sizeof(screen_off_steps_s[0]);
+                ++i)
+            {
+                if (screen_off_steps_s[i] > candidate->screen_off_timeout_s)
+                {
+                    candidate->screen_off_timeout_s = screen_off_steps_s[i];
+                    return RT_EOK;
+                }
+            }
+
+            // 当前值已到末档，回到禁用息屏超时。
+            candidate->screen_off_timeout_s = screen_off_steps_s[0];
+            return RT_EOK;
+
+        case CONFIG_EDIT_TOGGLE_MOTION:
+            candidate->motion_enabled ^= UINT8_C(1);
+            return RT_EOK;
+
+        default:
+            return -RT_EINVAL;
+    }
+}
+
+
+/*
+ * 简介：在同一把锁下生成候选配置并登记保存状态。
+ * 输入：values 非空时提交整份配置，否则按 action 编辑最新目标。
+ *       generation 为可空输出，wait_ticks 为取配置锁的等待策略。
+ * 返回值：RAM 受理或去重返回 RT_EOK，其他情况返回相应错误。
+ * 说明：锁内只做准入、值计算和待办登记。唤醒 worker 在解锁后执行。
+ */
+static rt_err_t config_service_submit_impl(const config_values_t *values,
+                                           config_edit_action_t action,
+                                           uint32_t *generation,
+                                           rt_int32_t wait_ticks)
+{
+    config_service_status_t *status = &g_cfg_ctx.status;
+    const bool is_edit = (values == RT_NULL);
+    config_values_t candidate;
+    bool ipc_ready;
+    bool same_target;
+    bool matches_saved;
+    bool notify_worker = false;
+    uint32_t accepted_generation = 0U;
+    rt_err_t rc;
+
+    rt_enter_critical();
+    ipc_ready = g_cfg_ipc_ready;
+    rt_exit_critical();
+
+    if (!ipc_ready)
+    {
+        return -RT_EBUSY;
+    }
+
+    rc = rt_mutex_take(&g_cfg_lock, wait_ticks);
+    if (rc != RT_EOK)
+    {
+        return (wait_ticks == 0 && rc == -RT_ETIMEOUT) ? -RT_EBUSY : rc;
+    }
+
+#if WATCH_CONFIG_TEST_ENABLE
+    if (g_cfg_ctx.test_pending != CONFIG_TEST_NONE || g_cfg_ctx.test_running)
+    {
+        rc = -RT_EBUSY;
+        goto unlock;
+    }
+#endif
+
+    // 保留原有准入规则。重载登记后也暂停接收配置变更。
+    if (status->phase != CONFIG_SERVICE_READY ||
+        g_cfg_ctx.startup_test != CONFIG_TEST_NONE ||
+        g_cfg_ctx.reload_pending)
+    {
+        rc = -RT_EBUSY;
+        goto unlock;
+    }
+
+    if (is_edit)
+    {
+        // 在锁内取得最新目标，紧接着在同一把锁下计算编辑结果。
+        candidate = status->desired;
+        rc = config_apply_edit(action, &candidate);
+        if (rc != RT_EOK)
+        {
+            goto unlock;
+        }
+
+        if (!config_values_valid(&candidate))
+        {
+            rc = -RT_EINVAL;
+            goto unlock;
+        }
+    }
+    else
+    {
+        // 完整配置已经由公开入口校验。
+        candidate = *values;
+    }
+
+    same_target = config_values_equal(&status->desired, &candidate);
+    matches_saved = status->saved_valid &&
+                    config_values_equal(&status->saved, &candidate);
+
+    /*
+     * 编辑结果没变时沿用原目标代际和期限。
+     * 整份提交保留空卷上显式保存默认值的能力。
+     */
+    if (same_target &&
+        (is_edit || g_cfg_ctx.pending || status->committing ||
+         (matches_saved && !status->dirty)))
+    {
+        accepted_generation = status->desired_generation;
+        // 复用已有目标代际，原来的静默期和合并期限照常推进。
+        config_save_count_inc(&g_cfg_ctx.save_stats.submit_dedup);
+        goto unlock;
+    }
+
+    status->desired = candidate;
+    ++status->desired_generation;
+    accepted_generation = status->desired_generation;
+
+    if (is_edit && !status->committing && matches_saved&&
+        status->active_schema == CONFIG_SCHEMA_V1)
+    {
+        /*
+         * 编辑回到已确认的保存值，且 worker 还未开始提交。
+         * 取消待办，保存代际、提交终态和磁盘序号保留原值。
+         */
+                // 确实撤掉一批待保存请求时才记一次取消。
+        if (g_cfg_ctx.pending)
+        {
+            config_save_count_inc(&g_cfg_ctx.save_stats.pending_cancelled);
+        }
+
+        g_cfg_ctx.pending = false;
+        status->dirty = false;
+    }
+    else
+    {
+        const rt_tick_t now = rt_tick_get();
+
+        /*
+         * 提交正在进行时，即使目标回到旧 saved，也要登记下一批。
+         * 本次提交结束后，worker 会用新的 saved 再判断是否需要写。
+         */
+        if (!g_cfg_ctx.pending)
+        {
+            g_cfg_ctx.pending = true;
+            g_cfg_ctx.pending_since = now;
+        }
+
+        // 真正登记变更才刷新静默期，批次起点继续沿用。
+        g_cfg_ctx.last_change = now;
+        status->dirty = true;
+        notify_worker = true;
+    }
+
+unlock:
+    (void)rt_mutex_release(&g_cfg_lock);
+
+    if (rc != RT_EOK)
+    {
+        return rc;
+    }
+
+    if (generation != RT_NULL)
+    {
+        *generation = accepted_generation;
+    }
+
+    if (notify_worker)
+    {
+        // 待办已经登记。即使通知未送达，worker 还有 100 ms 兜底检查。
+        (void)rt_event_send(&g_cfg_event, CFG_EVENT_WORK);
+    }
+
+    return RT_EOK;
+}
+
+// 调用方已持有 g_cfg_lock。计数达到上限后保持最大值。
+static void config_save_count_inc(uint32_t *counter)
+{
+    if (*counter != UINT32_MAX)
+    {
+        ++(*counter);
+    }
+}
+/*
  * 简介：独占 LittleFS，串行执行加载、重挂载和提交。
  * 输入：parameter 未使用。
  * 返回值：无。
@@ -1156,8 +2106,7 @@ static void config_worker_finish(const config_job_t *job, config_commit_result_t
  */
 static void config_worker_entry(void *parameter)
 {
-    const rt_tick_t wait_ticks =
-    rt_tick_from_millisecond(CFG_WAKE_FALLBACK_MS);
+    rt_tick_t wait_ticks;
     config_job_t job;
     rt_uint32_t received;
 
@@ -1232,9 +2181,58 @@ static void config_worker_entry(void *parameter)
             continue;
         }
 
-        if (config_worker_take_job(rt_tick_get(), &job))
+        if (config_worker_take_job(&job, &wait_ticks))
         {
             config_commit_result_t result;
+
+#if WATCH_CONFIG_TEST_ENABLE
+            if (job.test_case == CONFIG_TEST_NOR_CUT_BEFORE_OPEN)
+            {
+                rt_err_t rc = config_worker_test_cut_before_open(&job);
+
+                // 运行到这里表示未完成复位。此时尚未进入实际文件提交。
+                result = (config_commit_result_t)
+                {
+                    .stage = CONFIG_COMMIT_GATE,
+                    .error = rc,
+                    .storage_touched = false
+                };
+                config_worker_finish(&job, result);
+
+                if (rt_mutex_take(&g_cfg_lock, RT_WAITING_FOREVER) == RT_EOK)
+                {
+                    config_test_status_t *test = &g_cfg_ctx.test_status;
+                    config_service_status_t *status = &g_cfg_ctx.status;
+
+                    if (test->test == job.test_case && test->id == job.test_id)
+                    {
+                        // 撤销本次诊断目标。保留 FAULT、原活动槽和提交首错。
+                        if (status->desired_generation == job.generation)
+                        {
+                            status->desired = status->saved;
+                            status->dirty = false;
+                            g_cfg_ctx.pending = false;
+                        }
+
+                        test->rc = rc;
+                        test->commit = result;
+                        test->awaiting_commit = false;
+                        test->done = true;
+                        g_cfg_ctx.test_running = false;
+                    }
+
+                    (void)rt_mutex_release(&g_cfg_lock);
+                }
+
+                continue;
+            }
+
+            if (job.test_case != CONFIG_TEST_NONE)
+            {
+                config_worker_run_compat_commit(backend, &job);
+                continue;
+            }
+#endif
 
             // take_job() 已释放共享锁。用固定的 job 副本写非活动文件，
             // 文件层负责依次完成写入、同步、关闭和重新打开核验。
@@ -1245,13 +2243,37 @@ static void config_worker_entry(void *parameter)
             continue;
         }
 
-        // 当前没有可执行的工作，等待工作事件或 100 ms 超时。
-        // OR 表示任一指定事件位满足即可，CLEAR 表示接收成功后清除该事件位。
-        // 唤醒和超时都回到循环顶部，以共享状态为准重新检查。
+        // 等待下次工作事件，最长等到本轮算出的期限。
+        // 事件到达或超时后，回到循环顶部按最新状态重新检查。
         (void)rt_event_recv(&g_cfg_event,
                             CFG_EVENT_WORK,
                             RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR,
                             (rt_int32_t)wait_ticks,
                             &received);
     }
+}
+
+/*
+ * 简介：为选中的 V0 副本登记一次 V1 迁移。
+ * 输入：loaded 为即将发布的配置状态，now 为单调 tick。
+ * 返回值：无。
+ * 说明：调用方已持有 g_cfg_lock。只登记待办，Flash 操作由原保存流程完成。
+ */
+static void config_schedule_migration_locked(config_service_status_t *loaded, rt_tick_t now)
+{
+    if (loaded->phase != CONFIG_SERVICE_READY ||
+        !loaded->saved_valid ||
+        loaded->active_schema != CONFIG_SCHEMA_V0)
+    {
+        return;
+    }
+
+    // 保留旧活动槽和已确认的 V0 值，等 V1 读回通过后再切换。
+    ++loaded->desired_generation;
+    loaded->migration_pending = true;
+    loaded->dirty = true;
+
+    g_cfg_ctx.pending = true;
+    g_cfg_ctx.pending_since = now;
+    g_cfg_ctx.last_change = now;
 }

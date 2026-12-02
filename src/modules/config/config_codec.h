@@ -6,11 +6,13 @@
 #include "config_types.h"
 
 // 配置文件格式版本和长度，所有长度均以字节为单位。
-#define CONFIG_SCHEMA_V1          UINT16_C(1)  // uint16_t 版本字段，1 表示 V1 格式
-#define CONFIG_HEADER_SIZE        16u          // 固定头部长度，包含标识、版本、负载长度、序号和 CRC
-#define CONFIG_V1_PAYLOAD_SIZE     8u          // V1 配置数据长度，不含头部
-#define CONFIG_V1_RECORD_SIZE     (CONFIG_HEADER_SIZE + CONFIG_V1_PAYLOAD_SIZE)  // V1 完整记录长度，共 24 字节
-
+#define CONFIG_SCHEMA_V1            UINT16_C(1)  // uint16_t 版本字段，1 表示 V1 格式
+#define CONFIG_HEADER_SIZE          16u          // 固定头部长度，包含标识、版本、负载长度、序号和 CRC
+#define CONFIG_V1_PAYLOAD_SIZE      8u          // V1 配置数据长度，不含头部
+#define CONFIG_V1_RECORD_SIZE       (CONFIG_HEADER_SIZE + CONFIG_V1_PAYLOAD_SIZE)  // V1 完整记录长度，共 24 字节
+#define CONFIG_SCHEMA_V0            UINT16_C(0)  // 旧格式兼容试件的版本号
+#define CONFIG_V0_PAYLOAD_SIZE      4u          // 亮度、计步和两个保留字节
+#define CONFIG_V0_RECORD_SIZE       (CONFIG_HEADER_SIZE + CONFIG_V0_PAYLOAD_SIZE)
 // 配置编解码接口的返回结果。
 typedef enum
 {

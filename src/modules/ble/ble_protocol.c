@@ -12,10 +12,12 @@ ble_protocol_codec_result_t ble_protocol_encode_result(const ble_protocol_result
                                                         uint8_t *out, size_t out_capacity);
 ble_protocol_codec_result_t ble_protocol_encode_status(const ble_protocol_status_t *value, uint8_t *out,
                                                         size_t out_capacity);
+ble_protocol_codec_result_t ble_protocol_encode_config_status( const ble_protocol_config_status_t *value,
+                                                         uint8_t *out, size_t capacity);                //将配置状态编码为固定 20 B 的 V1 只读帧
 //私有函数声明
 static uint32_t ble_protocol_read_le(const uint8_t *bytes, size_t length);          //逐字节读取小端无符号整数
 static void ble_protocol_write_le(uint8_t *bytes, size_t length, uint64_t value);   //逐字节写入小端无符号整数
-
+static uint16_t ble_protocol_config_error_wire(int32_t error);                      //将错误码夹紧到协议的有符号 16 位范围
 
 /* ------------------------------------------------------------ 公开函数 ------------------------------------------------------------ */
 
@@ -507,7 +509,88 @@ ble_protocol_codec_result_t ble_protocol_encode_status( const ble_protocol_statu
     return BLE_PROTOCOL_CODEC_OK;
 }
 
-/* ------------------------------------------------------------ 公开函数 ------------------------------------------------------------ */
+/*
+ * 简介：将配置状态编码为固定 20 B 的 V1 只读帧。
+ * 输入：value 为只读状态副本，out 为调用者提供的可写缓冲，
+ *       capacity 为缓冲容量。
+ * 返回值：成功 BLE_PROTOCOL_CODEC_OK，参数或容量错误返回对应枚举。
+ * 说明：清除保留位和无效字段。成功时写入 out 的前 20 B。
+ */
+ble_protocol_codec_result_t ble_protocol_encode_config_status( const ble_protocol_config_status_t *value, uint8_t *out, size_t capacity)
+{
+    uint8_t frame[BLE_PROTOCOL_CONFIG_STATUS_BYTES] =
+    {
+        BLE_PROTOCOL_VERSION, BLE_PROTOCOL_FRAME_CONFIG_STATUS
+    };
+    uint16_t flags;
+
+    if (value == NULL || out == NULL)
+    {
+        return BLE_PROTOCOL_CODEC_INVALID_ARG;
+    }
+
+    if (capacity < sizeof(frame))
+    {
+        return BLE_PROTOCOL_CODEC_NO_SPACE;
+    }
+
+    // 只发送 V1 已定义的标志位。
+    flags = (uint16_t)(value->flags & BLE_CFG_KNOWN_MASK);
+
+    if ((flags & BLE_CFG_UNAVAILABLE) != 0U)
+    {
+        // 不可用帧只保留版本、类型和 UNAVAILABLE。其余字节保持初值 0。
+        flags = BLE_CFG_UNAVAILABLE;
+    }
+    else
+    {
+        // 目标无效时，清掉依赖它的标志，目标亮度保持 0。
+        if ((flags & BLE_CFG_TARGET_VALID) != 0U)
+        {
+            frame[14] = value->target_brightness_pct;
+        }
+        else
+        {
+            flags &= (uint16_t)~(BLE_CFG_DEFAULT_TARGET |
+                                 BLE_CFG_MOTION_TARGET_ON);
+        }
+
+        // 已保存值有效时，才写已保存亮度和磁盘序号。序号 0 仍合法。
+        if ((flags & BLE_CFG_SAVED_VALID) != 0U)
+        {
+            frame[15] = value->saved_brightness_pct;
+            ble_protocol_write_le(&frame[16], 4U, value->active_sequence);
+        }
+
+        // 运动实况无效时，清掉 RUNNING 标志。
+        if ((flags & BLE_CFG_MOTION_VALID) == 0U)
+        {
+            flags &= (uint16_t)~BLE_CFG_MOTION_RUNNING;
+        }
+
+        // byte 4～7：各阶段和原因，每项 1 B。
+        frame[4] = value->cfg_phase;
+        frame[5] = value->load_reason;
+        frame[6] = value->save_stage;
+        frame[7] = value->motion_apply_state;
+
+        // byte 8～13：三个错误码，每项为有符号 16 位小端。
+        ble_protocol_write_le(&frame[8], 2U,
+                              ble_protocol_config_error_wire(value->config_error));
+        ble_protocol_write_le(&frame[10], 2U,
+                              ble_protocol_config_error_wire(value->save_error));
+        ble_protocol_write_le(&frame[12], 2U,
+                              ble_protocol_config_error_wire(value->motion_error));
+    }
+
+    // byte 2～3：归一化后的 flags，小端。
+    ble_protocol_write_le(&frame[2], 2U, flags);
+
+    memcpy(out, frame, sizeof(frame));
+    return BLE_PROTOCOL_CODEC_OK;
+}
+
+/* ------------------------------------------------------------ 私有函数 ------------------------------------------------------------ */
 /*
  * 简介：逐字节读取小端无符号整数。
  * 输入：bytes指向至少length个可读字节，length取2或4，指针不可为空。
@@ -542,4 +625,25 @@ static void ble_protocol_write_le(uint8_t *bytes, size_t length, uint64_t value)
         bytes[index] = (uint8_t)(value & UINT64_C(0xFF));
         value >>= 8U;
     }
+}
+
+/*
+ * 简介：将错误码夹紧到协议的有符号 16 位范围。
+ * 输入：error 为业务层提供的原始错误码。
+ * 返回值：用于写入小端字节帧的 16 位编码值。
+ * 说明：先在 int32_t 范围内夹紧，再转换为 uint16_t。
+ *       例如 -5 转为 0xFFFB，写入小端后为 FB FF。
+ */
+static uint16_t ble_protocol_config_error_wire(int32_t error)
+{
+    if (error < INT16_MIN)
+    {
+        error = INT16_MIN;
+    }
+    else if (error > INT16_MAX)
+    {
+        error = INT16_MAX;
+    }
+
+    return (uint16_t)error;
 }

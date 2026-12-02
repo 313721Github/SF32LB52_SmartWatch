@@ -27,6 +27,7 @@ typedef enum
     APP_EVENT_INDICATOR_SELF_TEST,
     APP_EVENT_UI_READY,
     APP_EVENT_UI_FAILED,
+    APP_EVENT_SETTINGS_EDIT,  // 设置页提交一条相对编辑，value 保存动作编号
     APP_EVENT_TYPE_COUNT
 
 }app_event_type_t;

@@ -10,6 +10,7 @@
 
 #include <rthw.h>
 #include <string.h>
+#include "app_main.h"
 
 #define BLE_WAKE_CHANGED          (UINT32_C(1) << 0)
 #define BLE_WORKER_POLL_MS        50U
@@ -23,6 +24,9 @@
 #define BLE_GATT_STATUS_NOTIFY_MS       1000U  // 两次状态通知成功提交的最短间隔。
 #define BLE_GATT_TX_RETRY_MS              50U  // SDK提交重试的最短间隔。
 #define BLE_GATT_RESULT_TX_WAIT_MS       3000U  // 结果通知等待发送的预算。
+
+#define BLE_GATT_CONFIG_REFRESH_MS   250U  // 配置状态采样尝试间隔
+#define BLE_GATT_CONFIG_STALE_MS    1000U  // app 快照达到此年龄时降级
 typedef enum
 {
     BLE_INIT_IDLE = 0,
@@ -188,6 +192,10 @@ typedef struct
     bool status_sampled;      // worker是否已经完成过一次状态缓存采样。
     rt_tick_t status_sample_tick; // 最近一次状态采样并提交缓存的时刻。
 
+    uint8_t config_status_frame[BLE_PROTOCOL_CONFIG_STATUS_BYTES];
+    bool config_status_sampled;          // 当前连接已发布过一份 app 样本
+    rt_tick_t config_status_source_tick;  // app 发布该样本时的 tick
+
     ble_gatt_channel_state_t channel[BLE_GATT_TX_COUNT];
 } ble_gatt_shared_t;
 
@@ -219,6 +227,9 @@ typedef struct
 
     bool status_poll_started;
     rt_tick_t last_status_poll_tick;
+
+    bool config_poll_started;       // 当前连接代际是否已尝试采样
+    rt_tick_t last_config_poll_tick; // 最近一次采样尝试的 tick
 
     bool attempted[BLE_GATT_TX_COUNT];
     rt_tick_t last_attempt_tick[BLE_GATT_TX_COUNT];
@@ -381,6 +392,11 @@ static void ble_gatt_refresh_status(rt_tick_t now);
 static void ble_gatt_notify_one(ble_gatt_tx_channel_t channel,rt_tick_t now);//有限尝试提交一个通道的通知
 static void ble_gatt_step(rt_tick_t now);                                   //推进GATT采样和有限通知发送
 
+// 仅由worker调用：把当前连接的配置状态编码成一份app快照
+static void ble_gatt_make_config_status_unavailable(uint8_t *out);          //生成固定 20 B 的配置状态不可用帧
+static void ble_gatt_refresh_config_status(rt_tick_t now);                  //从 app 采样配置状态，并发布到采样所属连接的只读缓存
+static uint16_t ble_gatt_copy_config_status(uint8_t conn_idx,uint8_t *out,
+                                            size_t capacity);               //向 SDK GET 调用方复制当前连接的配置状态
 ////内部测试与诊断契约
 static void ble_test_update_locked(rt_tick_t now, rt_bool_t force_off);             //清理已到期、已耗尽或被强制取消的测试配置
 static rt_bool_t ble_test_rx_paused_locked(rt_tick_t now);                          //判断是否暂停领取新请求
@@ -1385,6 +1401,11 @@ uint16_t ble_service_copy_gatt_value( uint8_t conn_idx,watch_ble_gatt_value_t ki
     if (out == RT_NULL)
     {
         return 0U;
+    }
+
+    if (kind == WATCH_BLE_GATT_CONFIG_STATUS)
+    {
+        return ble_gatt_copy_config_status(conn_idx, out, capacity);
     }
 
     index = ble_gatt_channel_from_kind(kind);
@@ -4155,6 +4176,211 @@ static void ble_gatt_make_status_stale(uint8_t *frame)
 }
 
 /*
+ * 简介：生成固定 20 B 的配置状态不可用帧。
+ * 输入：out 为至少可写 20 B 的非空缓冲。
+ * 返回值：无。
+ * 说明：只填调用者提供的缓冲，可用于连接初值和 GET 降级。
+ */
+static void ble_gatt_make_config_status_unavailable(uint8_t *out)
+{
+    memset(out, 0, BLE_PROTOCOL_CONFIG_STATUS_BYTES);
+    out[0] = BLE_PROTOCOL_VERSION;
+    out[1] = BLE_PROTOCOL_FRAME_CONFIG_STATUS;
+    out[2] = (uint8_t)BLE_CFG_UNAVAILABLE;
+    out[3] = (uint8_t)(BLE_CFG_UNAVAILABLE >> 8U);
+}
+
+/*
+ * 简介：从 app 采样配置状态，并发布到采样所属连接的只读缓存。
+ * 输入：now 为本轮采样尝试时的单调 tick。
+ * 返回值：无。
+ * 说明：仅 BLE worker 调用。下游快照读取和编码在临界区外执行，
+ *       连接校验和缓存发布使用短临界区。
+ */
+static void ble_gatt_refresh_config_status(rt_tick_t now)
+{
+    app_config_snapshot_t snapshot;
+    ble_protocol_config_status_t value = {0};
+    uint8_t frame[BLE_PROTOCOL_CONFIG_STATUS_BYTES];
+    uint32_t epoch;
+    uint8_t conn_idx;
+    rt_base_t level;
+    rt_err_t rc;
+
+    // 捕获本次采样所属的连接。只处理本轮已识别的连接代际。
+    level = rt_hw_interrupt_disable();
+    conn_idx = g_ble.gatt.conn_idx;
+    epoch = g_ble.gatt.conn_epoch;
+
+    if (!ble_gatt_current_locked(conn_idx) ||
+        epoch != g_ble_gatt_worker.observed_epoch)
+    {
+        rt_hw_interrupt_enable(level);
+        return;
+    }
+    rt_hw_interrupt_enable(level);
+
+    // 限频按上次尝试计算。首次采样由 started 标志识别。
+    if (g_ble_gatt_worker.config_poll_started &&
+        (rt_tick_t)(now - g_ble_gatt_worker.last_config_poll_tick) <
+            ble_gatt_ms_to_ticks(BLE_GATT_CONFIG_REFRESH_MS))
+    {
+        return;
+    }
+
+    g_ble_gatt_worker.config_poll_started = true;
+    g_ble_gatt_worker.last_config_poll_tick = now;
+
+    /*
+     * 尚未发布、板型未启用或暂时读失败时，保留原缓存及原来源时间。
+     * 未启用配置的板型会始终读到连接初始化时的不可用帧。
+     */
+    rc = app_config_get_snapshot(&snapshot);
+    if (rc != RT_EOK)
+    {
+        return;
+    }
+
+    // app 取得配置服务锁失败时，没有新的配置服务字段可发布。
+    if (snapshot.cfg_snapshot_rc == -RT_EBUSY)
+    {
+        return;
+    }
+
+    /*
+     * 阶段和错误独立于目标有效性。
+     * WAIT 可以携带加载阶段。FAULT 也可以同时携带有效的默认目标。
+     */
+    value.cfg_phase = (uint8_t)snapshot.cfg_phase;
+    value.load_reason = (uint8_t)snapshot.load_reason;
+    value.save_stage = (uint8_t)snapshot.save_stage;
+    value.motion_apply_state = (uint8_t)snapshot.motion_apply_state;
+
+    // 配置错误码优先报告启动失败，其次是加载错误，再次是快照读取错误。
+    if (snapshot.cfg_start_rc != RT_EOK)
+    {
+        value.config_error = (int32_t)snapshot.cfg_start_rc;
+    }
+    else if (snapshot.load_error != 0)
+    {
+        value.config_error = (int32_t)snapshot.load_error;
+    }
+    else
+    {
+        value.config_error = (int32_t)snapshot.cfg_snapshot_rc;
+    }
+
+    value.save_error = (int32_t)snapshot.save_error;
+    value.motion_error = (snapshot.motion_init_rc != RT_EOK)
+                       ? (int32_t)snapshot.motion_init_rc
+                       : (int32_t)snapshot.motion_apply_rc;
+
+    if (snapshot.source != APP_CFG_SOURCE_WAIT)
+    {
+        value.flags |= BLE_CFG_TARGET_VALID;
+        value.target_brightness_pct = snapshot.target.brightness_pct;
+
+        if (snapshot.source == APP_CFG_SOURCE_DEFAULT ||
+            snapshot.source == APP_CFG_SOURCE_TIMEOUT)
+        {
+            value.flags |= BLE_CFG_DEFAULT_TARGET;
+        }
+        if (snapshot.target.motion_enabled != 0U)
+        {
+            value.flags |= BLE_CFG_MOTION_TARGET_ON;
+        }
+    }
+
+    if (snapshot.saved_valid)
+    {
+        value.flags |= BLE_CFG_SAVED_VALID;
+        value.saved_brightness_pct = snapshot.saved.brightness_pct;
+        value.active_sequence = snapshot.active_sequence;
+    }
+
+    if (snapshot.dirty)
+    {
+        value.flags |= BLE_CFG_DIRTY;
+    }
+    if (snapshot.committing)
+    {
+        value.flags |= BLE_CFG_COMMITTING;
+    }
+    if (snapshot.save_pending)
+    {
+        value.flags |= BLE_CFG_SAVE_PENDING;
+    }
+
+    if (snapshot.motion_state_valid)
+    {
+        value.flags |= BLE_CFG_MOTION_VALID;
+        if (snapshot.motion_state == MOTION_SERVICE_RUNNING)
+        {
+            value.flags |= BLE_CFG_MOTION_RUNNING;
+        }
+    }
+
+    if (ble_protocol_encode_config_status(&value, frame, sizeof(frame)) !=
+        BLE_PROTOCOL_CODEC_OK)
+    {
+        level = rt_hw_interrupt_disable();
+        ++g_ble.gatt_stats.cache_encode_failures;
+        rt_hw_interrupt_enable(level);
+        return;
+    }
+
+    // 编码期间可能断开并复用同一索引，因此索引和原代际都要复核。
+    level = rt_hw_interrupt_disable();
+    if (ble_gatt_current_locked(conn_idx) && g_ble.gatt.conn_epoch == epoch)
+    {
+        memcpy(g_ble.gatt.config_status_frame, frame, sizeof(frame));
+        g_ble.gatt.config_status_source_tick = snapshot.published_tick;
+        g_ble.gatt.config_status_sampled = true;
+    }
+    rt_hw_interrupt_enable(level);
+}
+
+/*
+ * 简介：向 SDK GET 调用方复制当前连接的配置状态。
+ * 输入：conn_idx 为 SDK 连接索引，out 为输出区，capacity 为其容量。
+ * 返回值：完整帧返回 20，参数或连接异常返回 0。
+ * 说明：尚未采样或样本已过期时，将输出副本改成标准不可用帧。
+ */
+static uint16_t ble_gatt_copy_config_status(uint8_t conn_idx, uint8_t *out, size_t capacity)
+{
+    bool sampled;
+    rt_tick_t source_tick;
+    rt_base_t level;
+
+    if (out == RT_NULL || capacity < BLE_PROTOCOL_CONFIG_STATUS_BYTES)
+    {
+        return 0U;
+    }
+
+    level = rt_hw_interrupt_disable();
+    if (!ble_gatt_current_locked(conn_idx))
+    {
+        rt_hw_interrupt_enable(level);
+        return 0U;
+    }
+
+    memcpy(out, g_ble.gatt.config_status_frame,
+           BLE_PROTOCOL_CONFIG_STATUS_BYTES);
+    sampled = g_ble.gatt.config_status_sampled;
+    source_tick = g_ble.gatt.config_status_source_tick;
+    rt_hw_interrupt_enable(level);
+
+    // 用 sampled 区分是否采样。tick 为 0 仍可以是一次有效发布时间。
+    if (!sampled ||
+        (rt_tick_t)(rt_tick_get() - source_tick) >=
+            ble_gatt_ms_to_ticks(BLE_GATT_CONFIG_STALE_MS))
+    {
+        ble_gatt_make_config_status_unavailable(out);
+    }
+
+    return BLE_PROTOCOL_CONFIG_STATUS_BYTES;
+}
+/*
  * 简介：建立新连接GATT初值，或关闭旧连接GATT状态。
  * 输入：有效连接传非0epoch和实际索引；
  *       关闭时传0和WATCH_BLE_INVALID_CONN_IDX。
@@ -4189,6 +4415,9 @@ static void ble_gatt_reset_locked(uint32_t epoch, uint8_t conn_idx)
     // 参数完整时，建立本次连接的归属。
     g_ble.gatt.conn_epoch = epoch;
     g_ble.gatt.conn_idx = conn_idx;
+
+    // 连接建立后立即可读一份合法的不可用帧。
+    ble_gatt_make_config_status_unavailable(g_ble.gatt.config_status_frame);
 
     result = &g_ble.gatt.channel[BLE_GATT_TX_RESULT];
     status = &g_ble.gatt.channel[BLE_GATT_TX_STATUS];
@@ -5055,6 +5284,9 @@ static void ble_gatt_step(rt_tick_t now)
         g_ble_gatt_worker.status_sent = false;
         g_ble_gatt_worker.last_status_sent_tick = 0U;
 
+        g_ble_gatt_worker.config_poll_started = false;
+        g_ble_gatt_worker.last_config_poll_tick = 0U;
+
         /*
          * 所有工作标志重置完成后，再提交已观察代际。
          * 不修改motion/time工作区；下一次获取成功后会覆盖，
@@ -5088,4 +5320,7 @@ static void ble_gatt_step(rt_tick_t now)
     ble_gatt_notify_one(BLE_GATT_TX_RESULT,rt_tick_get());
 
     ble_gatt_notify_one(BLE_GATT_TX_STATUS,rt_tick_get());
+
+    // 配置状态只更新读取缓存。
+    ble_gatt_refresh_config_status(rt_tick_get());
 }

@@ -1,10 +1,13 @@
+#include <string.h>
 #include "config_store.h"
-
 #include "config_codec.h"
 #include "config_ram_bd.h"
 #include "config_test.h"
-static lfs_t g_lfs;             // LittleFS 卷实例，挂载后供文件打开、读写和卸载使用。
+#include "ptab.h"
 
+#define CONFIG_SPACE_TEST_PATH "/cfg.tfill"
+
+static lfs_t g_lfs;             // LittleFS 卷实例，挂载后供文件打开、读写和卸载使用。
 //ram
 // 记录当前 RAM 镜像在本次上电期间是否已成功格式化。
 static bool g_ram_formatted;    // 卸载后重新挂载同一份镜像时，依靠这个标志跳过再次格式化。
@@ -30,6 +33,7 @@ static config_store_nor_diag_t g_store_nor_diag;    // 由 worker 更新和读�
 
 
 //公开函数声明
+int config_store_check_space_clean(void);
 //ram
 int config_store_mount_ram(void);   //首次准备并挂载唯一的 RAM 测试卷。
 int config_store_remount_ram(void); //卸载并重新挂载同一 RAM 镜像
@@ -47,6 +51,15 @@ config_store_nor_diag_t config_store_get_nor_diag(void);    //取得 NOR 文件�
 //测试模块
 #if WATCH_CONFIG_TEST_ENABLE
 int config_store_mount_nor_test(config_test_case_t startup_test);   //带一次启动故障用例进入 NOR 挂载流程
+int config_store_test_damage_ram_b(config_test_case_t test);    //构造任务 08 的 CRC 错误或截断试件
+int config_store_test_install_ram_fixture(config_test_case_t test);// 在已挂载的 RAM 卷安装固定试件，写入前核对 A/B 基线。
+int config_store_test_verify_ram_fixture(config_test_case_t test);// 以只读方式核对 B 文件的实际长度和全部原始字节。
+static int config_store_test_write_ram_b(const uint8_t *bytes, lfs_size_t length);  //在已挂载的 RAM 卷改写固定 B 文件
+static const uint8_t *config_store_test_fixture_bytes(config_test_case_t test,
+                                                      lfs_size_t *length);      // 安装和复核共用同一份预期字节。普通 NOSPC 的预期值来自原 V1 基线
+static int config_store_test_read_ram_baseline(config_record_t *slot_b);    //// 读取真实 A/B 基线。两个文件都通过检查后才允许改写试件。
+static int config_store_test_space_pressure(config_space_test_report_t *report,
+                                            uint32_t max_bytes);  //向固定测试文件写入数据，记录真实的 LittleFS 空间不足
 #endif
 /* ------------------------------------------------------------ 公开函数 ------------------------------------------------------------ */
 /* ----------------------------- ram ----------------------------- */
@@ -285,6 +298,30 @@ config_commit_result_t config_store_commit(config_slot_id_t target, const config
 }
 
 /*
+ * 检查当前已挂载的卷是否残留填充文件。
+ * 仅由 cfgwork 调用。路径不存在返回 0，存在或查询失败保留对应错误。
+ */
+int config_store_check_space_clean(void)
+{
+    struct lfs_info info;
+    int rc;
+
+    if (!g_mounted)
+    {
+        return LFS_ERR_INVAL;
+    }
+
+    rc = lfs_stat(&g_lfs, CONFIG_SPACE_TEST_PATH, &info);
+    if (rc == LFS_ERR_NOENT)
+    {
+        return 0;
+    }
+
+    return (rc == 0) ? LFS_ERR_EXIST : rc;
+}
+
+
+/*
  * 简介：写入指定非活动副本，并重新打开核对。
  * 输入：target 是 worker 选定的非活动 A/B；values 借用且非空；
  *       sequence 为本次磁盘提交序号，允许回绕到 0。
@@ -395,6 +432,7 @@ static config_commit_result_t config_store_commit_impl(config_slot_id_t target,c
 
     // 确认读到的合法记录确实对应本次提交，再由 worker 更新活动副本。
     if (actual.state != CONFIG_SLOT_VALID ||
+        actual.schema != CONFIG_SCHEMA_V1 ||
         actual.sequence != sequence ||
         !config_values_equal(&actual.values, values))
     {
@@ -417,23 +455,7 @@ int config_store_mount_nor(void)
     return config_store_mount_nor_impl(CONFIG_TEST_NONE);
 }
 
-#if WATCH_CONFIG_TEST_ENABLE
-/*
- * 简介：带一次启动故障用例进入 NOR 挂载流程。
- * 输入：startup_test 为 NOR 注册失败或挂载失败用例。
- * 返回值：参数错误返回 -RT_EINVAL，其余返回本次加载结果。
- */
-int config_store_mount_nor_test(config_test_case_t startup_test)
-{
-    if (startup_test != CONFIG_TEST_NOR_REGISTER_FAIL &&
-        startup_test != CONFIG_TEST_NOR_MOUNT_FAIL)
-    {
-        return -RT_EINVAL;
-    }
 
-    return config_store_mount_nor_impl(startup_test);
-}
-#endif
 
 /*
  * 简介：准备并挂载已有的 NOR 配置卷，支持首次启动故障用例。
@@ -641,61 +663,134 @@ config_store_nor_diag_t config_store_get_nor_diag(void)
 
 /* ------------------------------------------------------------ 公开函数 ------------------------------------------------------------ */
 #if WATCH_CONFIG_TEST_ENABLE
+
 /*
- * 简介：在已挂载的 RAM 卷中制作 CRC 错误或截断的 B 副本。
- * 输入：test 只接受 CONFIG_TEST_RAM_CRC 或 CONFIG_TEST_RAM_TRUNC。
- * 返回值：试件写入、同步和关闭均成功时返回 0；
- *         后端、用例或试件前置条件不符时返回 LFS_ERR_INVAL；
- *         文件操作失败时保留第一个错误，短写返回 LFS_ERR_IO。
- * 说明：仅 cfgwork 在没有其他文件句柄打开时调用。
- *       首先确认 A/1/50% 和 B/2/60% 均有效，通过后才允许截断固定路径 /cfg.b。
- *       写入错误发生后，B 的内容可能已经变化，应保留错误现场。
+ * 简介：带一次启动故障用例进入 NOR 挂载流程。
+ * 输入：startup_test 为 NOR 注册失败或挂载失败用例。
+ * 返回值：参数错误返回 -RT_EINVAL，其余返回本次加载结果。
  */
-int config_store_test_damage_ram_b(config_test_case_t test)
+int config_store_mount_nor_test(config_test_case_t startup_test)
+{
+    if (startup_test != CONFIG_TEST_NOR_REGISTER_FAIL &&
+        startup_test != CONFIG_TEST_NOR_MOUNT_FAIL)
+    {
+        return -RT_EINVAL;
+    }
+
+    return config_store_mount_nor_impl(startup_test);
+}
+
+
+// 固定试件。CRC 覆盖头部偏移 0～11 和负载。
+static const uint8_t g_ram_fixture_v0[] =
+{
+    0x57, 0x43, 0x46, 0x47, 0x00, 0x00, 0x04, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0xEA, 0xA1, 0x2B, 0x8A,
+    0x3C, 0x00, 0x00, 0x00
+};
+
+static const uint8_t g_ram_fixture_range[] =
+{
+    0x57, 0x43, 0x46, 0x47, 0x01, 0x00, 0x08, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0xA1, 0x1F, 0xB5, 0xC8,
+    0x65, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00
+};
+
+static const uint8_t g_ram_fixture_v2[] =
+{
+    0x57, 0x43, 0x46, 0x47, 0x02, 0x00, 0x08, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0xBE, 0x43, 0x14, 0xAB,
+    0x3C, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00
+};
+
+// 安装和复核共用同一份预期字节。普通 NOSPC 的预期值来自原 V1 基线。
+static const uint8_t *config_store_test_fixture_bytes(config_test_case_t test,
+                                                      lfs_size_t *length)
+{
+    switch (test)
+    {
+    case CONFIG_TEST_RAM_RANGE:
+        *length = sizeof(g_ram_fixture_range);
+        return g_ram_fixture_range;
+
+    case CONFIG_TEST_RAM_LEGACY:
+    case CONFIG_TEST_RAM_LEGACY_NOSPC:
+        *length = sizeof(g_ram_fixture_v0);
+        return g_ram_fixture_v0;
+
+    case CONFIG_TEST_RAM_FUTURE_PAIR:
+    case CONFIG_TEST_RAM_FUTURE_ONLY:
+        *length = sizeof(g_ram_fixture_v2);
+        return g_ram_fixture_v2;
+
+    default:
+        *length = 0u;
+        return NULL;
+    }
+}
+
+// 读取真实 A/B 基线。两个文件都通过检查后才允许改写试件。
+static int config_store_test_read_ram_baseline(config_record_t *slot_b)
 {
     config_record_t slot_a;
-    config_record_t slot_b;
-    uint8_t encoded[CONFIG_V1_RECORD_SIZE];
-    lfs_size_t write_size = (lfs_size_t)sizeof(encoded);
-    lfs_file_t file = {0};
-    lfs_ssize_t written;
     int rc;
-    int close_rc;
 
-    // 在打开任何文件之前验证测试类型和后端，故障注入只作用于 RAM 卷。
-    if ((test != CONFIG_TEST_RAM_CRC && test != CONFIG_TEST_RAM_TRUNC) ||
-        g_store_backend != CONFIG_BACKEND_RAM || !g_mounted)
+    if (g_store_backend != CONFIG_BACKEND_RAM || !g_mounted)
     {
         return LFS_ERR_INVAL;
     }
 
-    // 从真实文件读回 A，要求它可以充当回退副本。
     slot_a = config_store_read_slot(CONFIG_SLOT_ID_A, &rc);
     if (rc != 0)
     {
         return rc;
     }
     if (slot_a.state != CONFIG_SLOT_VALID ||
+        slot_a.schema != CONFIG_SCHEMA_V1 ||
         slot_a.sequence != UINT32_C(1) ||
         slot_a.values.brightness_pct != UINT8_C(50))
     {
         return LFS_ERR_INVAL;
     }
 
-    // 从真实文件读回 B，确保本轮破坏的是预期的较新副本。
-    slot_b = config_store_read_slot(CONFIG_SLOT_ID_B, &rc);
+    *slot_b = config_store_read_slot(CONFIG_SLOT_ID_B, &rc);
     if (rc != 0)
     {
         return rc;
     }
-    if (slot_b.state != CONFIG_SLOT_VALID ||
-        slot_b.sequence != UINT32_C(2) ||
-        slot_b.values.brightness_pct != UINT8_C(60))
+    if (slot_b->state != CONFIG_SLOT_VALID ||
+        slot_b->schema != CONFIG_SCHEMA_V1 ||
+        slot_b->sequence != UINT32_C(2) ||
+        slot_b->values.brightness_pct != UINT8_C(60))
     {
         return LFS_ERR_INVAL;
     }
 
-    // 按 B 的配置值和序号重新编码一条完整、合法的 V1 记录。
+    return 0;
+}
+
+/*
+ * 简介：构造任务 08 的 CRC 错误或截断试件。
+ * 说明：先编码完整的 V1，再修改 CRC 或缩短写入长度。
+ */
+int config_store_test_damage_ram_b(config_test_case_t test)
+{
+    config_record_t slot_b;
+    uint8_t encoded[CONFIG_V1_RECORD_SIZE];
+    lfs_size_t length = sizeof(encoded);
+    int rc;
+
+    if (test != CONFIG_TEST_RAM_CRC && test != CONFIG_TEST_RAM_TRUNC)
+    {
+        return LFS_ERR_INVAL;
+    }
+
+    rc = config_store_test_read_ram_baseline(&slot_b);
+    if (rc != 0)
+    {
+        return rc;
+    }
+
     if (config_encode_v1(&slot_b.values, slot_b.sequence,
                          encoded, sizeof(encoded)) != CONFIG_CODEC_OK)
     {
@@ -704,39 +799,370 @@ int config_store_test_damage_ram_b(config_test_case_t test)
 
     if (test == CONFIG_TEST_RAM_CRC)
     {
-        // V1 的 CRC 字段从字节 12 开始。翻转一位，保留完整的 24 B 长度。
         encoded[12] ^= UINT8_C(1);
     }
     else
     {
-        // 保留原有字节，只写前 23 B，让解码器在长度检查时拒绝该记录。
-        --write_size;
+        --length;
     }
 
-    // 以写入方式打开固定的 B 路径，并截断旧内容。
-    // 两次 read_slot() 已关闭各自的文件句柄，这里可复用 g_file_cfg 的文件缓存。
-    rc = lfs_file_opencfg(&g_lfs, &file, "/cfg.b",
-                          LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC,
-                          &g_file_cfg);
+    return config_store_test_write_ram_b(encoded, length);
+}
+
+/*
+ * 简介：在 RAM 卷安装第四批 B 的固定试件。
+ * 说明：普通 NOSPC 只核对基线。FUTURE_ONLY 在 B 完整关闭后删除 A。
+ */
+int config_store_test_install_ram_fixture(config_test_case_t test)
+{
+    config_record_t slot_b;
+    lfs_size_t length;
+    const uint8_t *bytes = config_store_test_fixture_bytes(test, &length);
+    int rc;
+
+    if (bytes == NULL && test != CONFIG_TEST_RAM_NOSPC)
+    {
+        return LFS_ERR_INVAL;
+    }
+
+    rc = config_store_test_read_ram_baseline(&slot_b);
     if (rc != 0)
     {
         return rc;
     }
 
-    // file_write 返回实际写入字节数或负错误。试件必须恰好写满本轮指定长度。
-    written = lfs_file_write(&g_lfs, &file, encoded, write_size);
-    if (written != (lfs_ssize_t)write_size)
+    if (test == CONFIG_TEST_RAM_NOSPC)
     {
-        rc = (written < 0) ? (int)written : LFS_ERR_IO;
+        // 复核时按 ram_save60 的完整配置重建原 B，先确认它就是该基线。
+        config_values_t expected = config_values_defaults();
+
+        expected.brightness_pct = UINT8_C(60);
+        return config_values_equal(&slot_b.values, &expected)
+             ? 0 : LFS_ERR_INVAL;
+    }
+
+    rc = config_store_test_write_ram_b(bytes, length);
+    if (rc == 0 && test == CONFIG_TEST_RAM_FUTURE_ONLY)
+    {
+        rc = lfs_remove(&g_lfs, "/cfg.a");
+    }
+
+    return rc;
+}
+
+/*
+ * 简介：复核固定 B 文件的真实长度和每个字节。
+ * 说明：只读打开。成功打开后统一关闭一次，并保留首错。
+ */
+int config_store_test_verify_ram_fixture(config_test_case_t test)
+{
+    uint8_t baseline[CONFIG_V1_RECORD_SIZE];
+    uint8_t actual[CONFIG_V1_RECORD_SIZE];
+    lfs_size_t length;
+    const uint8_t *expected = config_store_test_fixture_bytes(test, &length);
+    lfs_file_t file = {0};
+    lfs_soff_t size;
+    lfs_ssize_t count;
+    int rc;
+    int close_rc;
+
+    if (g_store_backend != CONFIG_BACKEND_RAM || !g_mounted)
+    {
+        return LFS_ERR_INVAL;
+    }
+
+    if (test == CONFIG_TEST_RAM_NOSPC)
+    {
+        config_values_t values = config_values_defaults();
+
+        values.brightness_pct = UINT8_C(60);
+        if (config_encode_v1(&values, UINT32_C(2), baseline,
+                             sizeof(baseline)) != CONFIG_CODEC_OK)
+        {
+            return LFS_ERR_INVAL;
+        }
+        expected = baseline;
+        length = sizeof(baseline);
+    }
+
+    if (expected == NULL || length == 0u || length > sizeof(actual))
+    {
+        return LFS_ERR_INVAL;
+    }
+
+    rc = lfs_file_opencfg(&g_lfs, &file, "/cfg.b", LFS_O_RDONLY, &g_file_cfg);
+    if (rc != 0)
+    {
+        return rc;
+    }
+
+    size = lfs_file_size(&g_lfs, &file);
+    if (size < 0)
+    {
+        rc = (int)size;
+    }
+    else if (size != (lfs_soff_t)length)
+    {
+        rc = LFS_ERR_CORRUPT;
     }
     else
     {
-        // 提交 LittleFS 中待写的文件数据和元数据，保留同步结果。
-        rc = lfs_file_sync(&g_lfs, &file);
+        count = lfs_file_read(&g_lfs, &file, actual, length);
+        if (count != (lfs_ssize_t)length)
+        {
+            rc = count < 0 ? (int)count : LFS_ERR_IO;
+        }
+        else if (memcmp(actual, expected, length) != 0)
+        {
+            rc = LFS_ERR_CORRUPT;
+        }
     }
 
-    // 成功打开的句柄统一关闭一次。写入或同步出错时，优先返回该错误。
     close_rc = lfs_file_close(&g_lfs, &file);
-    return (rc != 0) ? rc : close_rc;
+    return rc != 0 ? rc : close_rc;
 }
+/*
+ * 简介：在已挂载的 RAM 卷改写固定 B 文件。
+ * 输入：bytes 为试件字节，length 为实际写入长度。
+ * 返回值：成功为 0，失败保留第一个错误，短写返回 LFS_ERR_IO。
+ * 说明：调用方已通过用例和 A/B 基线检查。仅 cfgwork 调用。
+ */
+static int config_store_test_write_ram_b(const uint8_t *bytes, lfs_size_t length)
+{
+    lfs_file_t file = {0};
+    lfs_ssize_t written;
+    int rc;
+    int close_rc;
+
+    if (g_store_backend != CONFIG_BACKEND_RAM || !g_mounted ||
+        bytes == NULL || length == 0u || length > CONFIG_V1_RECORD_SIZE)
+    {
+        return LFS_ERR_INVAL;
+    }
+
+    rc = lfs_file_opencfg(&g_lfs, &file, "/cfg.b",
+                         LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC,
+                         &g_file_cfg);
+    if (rc != 0)
+    {
+        return rc;
+    }
+
+    written = lfs_file_write(&g_lfs, &file, bytes, length);
+    if (written == (lfs_ssize_t)length)
+    {
+        rc = lfs_file_sync(&g_lfs, &file);
+    }
+    else
+    {
+        rc = written < 0 ? (int)written : LFS_ERR_IO;
+    }
+
+    // 打开成功的句柄统一关闭一次。写入或同步的首错优先。
+    close_rc = lfs_file_close(&g_lfs, &file);
+    return rc != 0 ? rc : close_rc;
+}
+
+
+/*
+ * 简介：向固定测试文件写入数据，记录真实的 LittleFS 空间不足。
+ * 输入：report 由 cfgwork 持有，max_bytes 为本轮写入字节上限。
+ * 返回值：命中空间不足且清理成功返回 0，其他情况返回诊断错误。
+ * 说明：调用方已核对后端与权限。A/B 由调用方在测试前后核对。
+ */
+static int config_store_test_space_pressure(config_space_test_report_t *report,
+                                            uint32_t max_bytes)
+{
+    uint8_t chunk[256] = {0};
+    lfs_file_t file = {0};
+    struct lfs_info info;
+    rt_tick_t started;
+    rt_tick_t budget_ticks;
+    lfs_ssize_t written;
+    int rc;
+
+    *report = (config_space_test_report_t){0};
+
+    // 保留已有文件。如果盘面状态无法判断，同样停止。
+    rc = lfs_stat(&g_lfs, CONFIG_SPACE_TEST_PATH, &info);
+    if (rc != LFS_ERR_NOENT)
+    {
+        report->cleanup_required = true;
+        report->stat_after_rc = rc;
+        return (rc == 0) ? LFS_ERR_EXIST : rc;
+    }
+
+    report->blocks_before = lfs_fs_size(&g_lfs);
+    if (report->blocks_before < 0)
+    {
+        return (int)report->blocks_before;
+    }
+
+    started = rt_tick_get();
+    budget_ticks = rt_tick_from_millisecond(10000);
+    report->cleanup_required = true;
+
+    // 只创建新文件。仅对成功打开并取得归属的文件执行删除。
+    rc = lfs_file_opencfg(&g_lfs, &file, CONFIG_SPACE_TEST_PATH,
+                          LFS_O_WRONLY | LFS_O_CREAT | LFS_O_EXCL, &g_file_cfg);
+    if (rc < 0)
+    {
+        report->first_stage = CONFIG_COMMIT_OPEN;
+        report->first_error = rc;
+    }
+    else
+    {
+        while (report->bytes_written < max_bytes &&
+               (rt_tick_t)(rt_tick_get() - started) < budget_ticks)
+        {
+            written = lfs_file_write(&g_lfs, &file, chunk, sizeof(chunk));
+            if (written > 0)
+            {
+                report->bytes_written += (uint32_t)written;
+            }
+
+            if (written != (lfs_ssize_t)sizeof(chunk))
+            {
+                report->first_stage = CONFIG_COMMIT_WRITE;
+                report->first_error = (written < 0) ? (int)written : LFS_ERR_IO;
+                break;
+            }
+        }
+
+        if (report->first_error == 0)
+        {
+            report->budget_hit = true;
+            rc = lfs_file_sync(&g_lfs, &file);
+            if (rc < 0)
+            {
+                report->first_stage = CONFIG_COMMIT_SYNC;
+                report->first_error = rc;
+            }
+        }
+
+        report->close_rc = lfs_file_close(&g_lfs, &file);
+        if (report->first_error == 0 && report->close_rc < 0)
+        {
+            report->first_stage = CONFIG_COMMIT_CLOSE;
+            report->first_error = report->close_rc;
+        }
+
+        report->remove_rc = lfs_remove(&g_lfs, CONFIG_SPACE_TEST_PATH);
+    }
+
+    // open 报错时也读回确认。若留下文件，保留现场。
+    report->stat_after_rc = lfs_stat(&g_lfs, CONFIG_SPACE_TEST_PATH, &info);
+    report->cleanup_verified = (report->remove_rc == 0 &&
+                                report->stat_after_rc == LFS_ERR_NOENT);
+    report->blocks_after = lfs_fs_size(&g_lfs);
+
+    if (!report->cleanup_verified || report->blocks_after < 0)
+    {
+        return LFS_ERR_IO;
+    }
+    if (report->close_rc < 0 && report->close_rc != LFS_ERR_NOSPC)
+    {
+        return report->close_rc;
+    }
+    if (report->first_error == LFS_ERR_NOSPC)
+    {
+        return 0;
+    }
+    return (report->first_error != 0) ? report->first_error : -RT_ETIMEOUT;
+}
+
+/*
+ * 简介：在已挂载的 RAM 卷执行空间不足演练。
+ * 输入：report 是非空诊断输出。
+ * 返回值：通过为 0，其余为诊断错误。
+ * 说明：仅 cfgwork 调用，固定预算为 16 KiB，每次写入 256 B。
+ */
+int config_store_test_ram_space(config_space_test_report_t *report)
+{
+    if (report == NULL || g_store_backend != CONFIG_BACKEND_RAM || !g_mounted)
+    {
+        return LFS_ERR_INVAL;
+    }
+
+    return config_store_test_space_pressure(report, 16u * 1024u);
+}
+/*
+ * 核对已挂载的 NOR 卷及实测分区边界。
+ * 仅由 cfgwork 调用。准备复位用例和开启填充窗口前共用。
+ */
+int config_store_test_check_nor(uint32_t confirmed_start)
+{
+    config_nor_geometry_t geometry;
+    int rc;
+
+    if (confirmed_start != CONFIG_TEST_NOR_START ||
+        confirmed_start != WATCH_CFG_REGION_START_ADDR ||
+        g_store_backend != CONFIG_BACKEND_NOR ||
+        !g_mounted || g_store_nor_cfg == NULL)
+    {
+        return LFS_ERR_INVAL;
+    }
+
+    rc = config_nor_probe(&geometry);
+    if (rc != 0)
+    {
+        return rc;
+    }
+
+    if (!geometry.registered ||
+        geometry.stage != CONFIG_NOR_STAGE_READY ||
+        geometry.start != confirmed_start ||
+        geometry.length != CONFIG_TEST_NOR_LENGTH ||
+        geometry.length != WATCH_CFG_REGION_SIZE ||
+        geometry.length != g_store_nor_length ||
+        geometry.end_exclusive !=
+            CONFIG_TEST_NOR_START + CONFIG_TEST_NOR_LENGTH)
+    {
+        return LFS_ERR_INVAL;
+    }
+
+    return 0;
+}
+
+#if WATCH_CONFIG_TEST_NOR_SPACE
+/*
+ * 在专用配置卷中执行一次真实空间不足测试。
+ * 写窗口覆盖创建、填充、同步、关闭和删除，返回前统一关闭。
+ */
+int config_store_test_nor_space(uint32_t confirmed_start,
+                                config_space_test_report_t *report)
+{
+    config_nor_io_stats_t before;
+    config_nor_io_stats_t after;
+    int rc;
+
+    if (report == NULL)
+    {
+        return LFS_ERR_INVAL;
+    }
+
+    *report = (config_space_test_report_t){0};
+    rc = config_store_test_check_nor(confirmed_start);
+    if (rc != 0)
+    {
+        return rc;
+    }
+
+    rc = config_nor_begin_write(CONFIG_NOR_WRITE_TEST_SPACE);
+    if (rc != 0)
+    {
+        return rc;
+    }
+
+    before = config_nor_get_io_stats();
+    rc = config_store_test_space_pressure(report, 80u * 1024u);
+    config_nor_end_write();
+
+    after = config_nor_get_io_stats();
+    report->prog_calls = after.prog_calls - before.prog_calls;
+    report->erase_calls = after.erase_calls - before.erase_calls;
+    return rc;
+}
+#endif
+
 #endif
