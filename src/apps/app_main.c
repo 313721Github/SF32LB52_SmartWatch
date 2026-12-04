@@ -7,6 +7,8 @@
 #include "sensor_service.h"
 #include "time_service.h"
 #include "motion_service.h"
+#include "brightness_policy.h"
+
 #ifdef BSP_BLE_SIBLES
 #include "ble_service.h"
 #endif
@@ -78,7 +80,28 @@ static void app_motion_check_result(rt_tick_t now);
 static void app_config_publish(rt_tick_t now);
 // 消费设置编辑事件，并记录配置服务的接纳结果。
 static void app_handle_settings_edit(const app_event_t *event);
+
+//自动亮度
+
+/* policy 和时间基准仅由 app 线程推进。 */
+static brightness_policy_t g_app_brightness_policy;
+static rt_tick_t g_app_brightness_last_tick;
+static uint64_t g_app_brightness_clock_ticks;
+
+/* 发布区供其他线程按值复制。 */
+static app_brightness_snapshot_t g_app_brightness_published;
+static bool g_app_brightness_published_valid;
+
+static void app_brightness_init(void);  //初始化 app 线程独占的亮度策略状态和单调时基
+static void app_brightness_step(void);
+
+static brightness_als_state_t app_brightness_als_state(sensor_device_state_t state);    //将传感器服务报告的器件状态转换为亮度策略使用的 ALS 状态
+static brightness_estimate_t app_brightness_als_estimate(sensor_als_estimate_reason_t reason);  //将传感器服务的照度估算原因转换为亮度策略使用的估算分类
+static uint32_t app_brightness_ticks_to_ms(uint64_t ticks); //将 RT-Thread 单调 tick 换算为亮度策略使用的毫秒时间戳
+
 #endif
+
+/* ------------------------------------------------------------ app ------------------------------------------------------------ */
 
 static rt_mq_t g_event_queue=RT_NULL;
 static rt_thread_t g_app_thread=RT_NULL;
@@ -97,11 +120,15 @@ static rt_bool_t g_button_available = RT_FALSE;                     //按键初�
 static rt_bool_t g_app_initialized = RT_FALSE;                      //应用核心初始化成功
 static rt_bool_t g_ui_available = RT_FALSE;                         //ui模块是否初始化完成
 
+//公开函数声明
 rt_err_t app_main_init(void);
 rt_err_t app_event_post(const app_event_t *event);
 rt_err_t app_config_get_snapshot(app_config_snapshot_t *out);
+rt_err_t app_brightness_get_snapshot(app_brightness_snapshot_t *out);
 // 由 UI 线程调用，返回本次设置动作的队列投递结果。
 rt_err_t app_settings_post_edit(config_edit_action_t action);
+
+//私有函数声明
 static rt_err_t app_ui_event_handler(ui_runtime_event_t event,ui_failure_stage_t stage,rt_err_t error,void *user_data);//ui层回调
 static rt_err_t app_button_event_handler(const button_event_t *button_event,void *user_data);//应用层按键回调
 static void app_thread_entry(void *parameter);          //g_app_thread线程入口,接收mq
@@ -628,6 +655,9 @@ static void app_thread_entry(void *parameter)
 
     // 让首次循环立即检查启动交接。无符号 tick 减法支持回绕。
     rt_tick_t last_poll_tick = (rt_tick_t)(rt_tick_get() - poll_ticks);
+
+    // 由 app 线程在首次策略计算前建立初始状态和单调时基。
+    app_brightness_init();
 #endif
 
     (void)parameter;
@@ -647,6 +677,7 @@ static void app_thread_entry(void *parameter)
         {
             last_poll_tick = now;
             app_config_step(now);
+            app_brightness_step();
 
             // 将本轮协调用掉的时间计入间隔，重新计算队列等待时间。
             now = rt_tick_get();
@@ -1648,6 +1679,40 @@ rt_err_t app_config_get_snapshot(app_config_snapshot_t *out)
 #endif
 }
 
+/*
+ * 简介：读取 app 线程最近一次发布的亮度策略快照。
+ * 输入：out 为调用者提供的非空输出缓冲区。
+ * 返回值：成功返回 RT_EOK。out 为空返回 -RT_EINVAL，
+ *         首份快照尚未发布返回 -RT_EBUSY，
+ *         当前板型未接入配置协调时返回 -RT_ENOSYS。
+ * 说明：由线程上下文调用。在短临界区内检查发布标记并复制整份快照。
+ *       快照中的亮度值是策略目标。返回错误时保留 out 原有内容。
+ */
+rt_err_t app_brightness_get_snapshot(app_brightness_snapshot_t *out)
+{
+    if (out == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+
+#ifdef WATCH_APP_CONFIG_ENABLED
+    // 首份快照尚未发布时，调用者可以稍后重读。
+    rt_err_t rc = -RT_EBUSY;
+
+    // 与发布端使用同一临界区，确保可读标记与快照内容一致。
+    rt_enter_critical();
+    if (g_app_brightness_published_valid)
+    {
+        *out = g_app_brightness_published;
+        rc = RT_EOK;
+    }
+    rt_exit_critical();
+    return rc;
+#else
+    return -RT_ENOSYS;
+#endif
+}
+
 #ifdef WATCH_APP_CONFIG_ENABLED
 /*
  * 简介：读取配置服务快照，确定 app 当前采用的配置目标。
@@ -2182,10 +2247,247 @@ static void app_config_step(rt_tick_t now)
     app_config_publish(now);
 }
 
+/*
+ * 简介：将传感器服务报告的器件状态转换为亮度策略使用的 ALS 状态。
+ * 输入：state 为 ALS 器件在本轮传感器快照中的运行状态。
+ * 返回值：对应的亮度策略 ALS 状态。未初始化或未知状态返回 WAITING。
+ * 说明：保留暂时失败与离线的区别。器件处于 READY 时，
+ *       策略仍需检查样本有效性、年龄和照度估算结果。
+ */
+static brightness_als_state_t app_brightness_als_state(
+    sensor_device_state_t state)
+{
+    switch (state)
+    {
+        case SENSOR_DEVICE_STATE_READY:
+            return BRIGHTNESS_ALS_READY;
+
+        case SENSOR_DEVICE_STATE_TEMP_FAILED:
+            return BRIGHTNESS_ALS_TEMP_FAILED;
+
+        case SENSOR_DEVICE_STATE_OFFLINE:
+            return BRIGHTNESS_ALS_OFFLINE;
+
+        case SENSOR_DEVICE_STATE_UNINITIALIZED:
+        default:
+            return BRIGHTNESS_ALS_WAITING;
+    }
+}
+
+/*
+ * 简介：将传感器服务的照度估算原因转换为亮度策略使用的估算分类。
+ * 输入：reason 为 ALS 样本携带的照度估算原因。
+ * 返回值：对应的亮度策略估算分类。器件数据无效、增益不匹配、
+ *         计算失败或未知原因返回 INVALID。
+ * 说明：单独保留零计数、红外占优和饱和。有效零计数可按 0 mlux
+ *       参与暗档判断，红外占优和饱和分别进入对应的回退分支。
+ */
+static brightness_estimate_t app_brightness_als_estimate(
+    sensor_als_estimate_reason_t reason)
+{
+    switch (reason)
+    {
+        case SENSOR_ALS_REASON_OK:
+            return BRIGHTNESS_ESTIMATE_OK;
+
+        case SENSOR_ALS_REASON_ZERO_COUNTS:
+            return BRIGHTNESS_ESTIMATE_ZERO_COUNTS;
+
+        case SENSOR_ALS_REASON_IR_DOMINANT:
+            return BRIGHTNESS_ESTIMATE_IR_DOMINANT;
+
+        case SENSOR_ALS_REASON_SATURATED:
+            return BRIGHTNESS_ESTIMATE_SATURATED;
+
+        case SENSOR_ALS_REASON_DEVICE_INVALID:
+        case SENSOR_ALS_REASON_GAIN_MISMATCH:
+        case SENSOR_ALS_REASON_MATH_ERROR:
+        default:
+            return BRIGHTNESS_ESTIMATE_INVALID;
+    }
+}
+
+/*
+ * 简介：将 RT-Thread 单调 tick 换算为亮度策略使用的毫秒时间戳。
+ * 输入：ticks 为 app 扩展后的 64 位 tick 值，频率为 RT_TICK_PER_SECOND。
+ * 返回值：换算后取低 32 位的整数毫秒值，舍去不足 1 ms 的部分。
+ * 说明：当前时刻和采样时刻均用此函数换算。策略通过无符号差值
+ *       计算样本年龄和发布间隔，可跨越一次毫秒时间戳回绕。
+ */
+static uint32_t app_brightness_ticks_to_ms(uint64_t ticks)
+{
+    return (uint32_t)((ticks * UINT64_C(1000)) / RT_TICK_PER_SECOND);
+}
+
+/*
+ * 简介：初始化 app 线程独占的亮度策略状态和单调时基。
+ * 输入：无。
+ * 返回值：无。
+ * 说明：由 app 线程在进入周期循环前调用一次。用当前 RT-Thread
+ *       tick 初始化扩展时基，后续每轮累加经过的 tick。
+ */
+static void app_brightness_init(void)
+{
+    // 初始化滤波、覆盖和目标发布状态，首轮策略计算时再生成输出。
+    brightness_policy_init(&g_app_brightness_policy);
+
+    // 使用同一次 tick 读取建立原始计数基准和 64 位扩展时基。
+    g_app_brightness_last_tick = rt_tick_get();
+    g_app_brightness_clock_ticks = g_app_brightness_last_tick;
+}
+
+/*
+ * 简介：执行一轮亮度策略计算，并发布结果快照。
+ * 输入：无。使用 app 当前采用的配置目标和本轮读取的传感器快照。
+ * 返回值：无。策略计算成功后发布一份亮度结果，供其他线程按值读取。
+ * 说明：仅由 app 线程调用。读取快照、换算时间和计算策略均在
+ *       发布临界区外完成。ALS 读取失败时仍推进策略的单调时间。
+ */
+static void app_brightness_step(void)
+{
+    brightness_policy_input_t input = {0};
+    app_brightness_snapshot_t next = {0};
+    sensor_snapshot_t sensor;
+    const config_values_t *target = &g_app_cfg.view.target;
+
+    // 保留快照接口的原始返回码，供策略输入分类和后续诊断。
+    next.als_snapshot_rc = sensor_service_get_snapshot(&sensor);
+
+    // 在快照读取返回后取本轮 tick，将读取等待计入实际经过时间。
+    const rt_tick_t now = rt_tick_get();
+
+    // 先按原始 tick 宽度计算差值，再累加到 64 位时基，支持 tick 回绕。
+    g_app_brightness_clock_ticks +=
+        (rt_tick_t)(now - g_app_brightness_last_tick);
+    g_app_brightness_last_tick = now;
+    input.now_ms = app_brightness_ticks_to_ms(g_app_brightness_clock_ticks);
+
+    // 使用 app 已选定的运行目标，包含等待配置超时后采用的默认值。
+    input.config_valid = g_app_cfg.goal_valid;
+    input.auto_enabled = target->auto_brightness != 0U;
+    input.locked_override = target->manual_override != 0U;
+    input.manual_pct = target->brightness_pct;
+
+    // 本轮无临时覆盖动作。持久手动覆盖由 locked_override 表达。
+    input.override_action = BRIGHTNESS_OVERRIDE_NONE;
+
+    // 默认按 ALS 不可用处理。快照锁忙或等待超时单独报告为 BUSY。
+    input.als.read = BRIGHTNESS_ALS_UNAVAILABLE;
+    if (next.als_snapshot_rc == -RT_ETIMEOUT ||
+        next.als_snapshot_rc == -RT_EBUSY)
+    {
+        input.als.read = BRIGHTNESS_ALS_READ_BUSY;
+    }
+    else if (next.als_snapshot_rc == RT_EOK)
+    {
+        const sensor_device_status_t *status = &sensor.als_status;
+        const sensor_als_sample_t *sample = &sensor.als;
+
+        // 快照复制成功后，先传递器件当前状态和最近一次有效样本的可用性。
+        input.als.read = BRIGHTNESS_ALS_READ_OK;
+        input.als.state = app_brightness_als_state(status->state);
+        input.als.status_valid = status->valid != RT_FALSE;
+        input.als.stale = status->stale != RT_FALSE;
+
+        if (input.als.status_valid)
+        {
+            const rt_tick_t sample_age_ticks =
+                (rt_tick_t)(now - sample->sample_tick);
+
+            // 从本轮扩展时基减去样本年龄，还原该帧原始采样时刻。
+            // 重读同一帧时，当前时间会前进，采样时刻保持不变。
+            input.als.sample_ms = app_brightness_ticks_to_ms(
+                g_app_brightness_clock_ticks - sample_age_ticks);
+
+            // 使用 ALS 自身的序号去重，并分别传递状态与样本的配置版本。
+            input.als.seq = status->seq;
+            input.als.status_config_version = status->config_version;
+            input.als.sample_config_version = sample->config_version;
+
+            // 分开传递原始样本有效性、照度估算有效性和饱和原因。
+            input.als.sample_valid = sample->valid != RT_FALSE;
+            input.als.lux_valid = sample->estimate.lux_valid != RT_FALSE;
+            input.als.saturated = sample->estimate.saturated != RT_FALSE;
+            input.als.estimate = app_brightness_als_estimate( sample->estimate.reason);
+            input.als.lux_mlux = sample->estimate.lux_mlux;
+
+            // 保留样本实际使用的参数，供策略检查是否匹配预期配置。
+            input.als.gain = sample->gain;
+            input.als.integration_ms = sample->integration_ms;
+            input.als.repeat_ms = sample->repeat_ms;
+        }
+    }
+
+    // 由策略统一处理预热、回退、滞回和限频。计算成功才发布本轮结果。
+    if (!brightness_policy_step(&g_app_brightness_policy, &input, &next.output))
+    {
+        return;
+    }
+    next.published_tick = rt_tick_get();
+
+    // 在同一临界区写入完整快照和可读标记，供读取方一致复制。
+    rt_enter_critical();
+    g_app_brightness_published = next;
+    g_app_brightness_published_valid = true;
+    rt_exit_critical();
+}
+
+
 #endif
 
 
 #ifdef RT_USING_FINSH
+
+#ifdef WATCH_APP_CONFIG_ENABLED
+
+static int brightness_diag(void)
+{
+    app_brightness_snapshot_t snapshot;
+
+    /* 由 getter 复制最近发布的完整快照，后续打印只使用局部副本。 */
+    const rt_err_t rc = app_brightness_get_snapshot(&snapshot);
+    if (rc != RT_EOK)
+    {
+        /* 首份快照尚未发布时，getter 返回 -RT_EBUSY。 */
+        rt_kprintf("[BRIGHTNESS][SNAPSHOT] rc=%d\n", (int)rc);
+        return (int)rc;
+    }
+
+    const brightness_policy_output_t *out = &snapshot.output;
+
+    /* target 是经限频和斜率处理后的目标，requested 是本轮期望值。 */
+    rt_kprintf("[BRIGHTNESS][TARGET] target_pct=%u requested_pct=%u target_seq=%u\n",
+               (unsigned int)out->target_pct,
+               (unsigned int)out->requested_pct,
+               (unsigned int)out->target_seq);
+
+    /* 来源和原因使用枚举数值，方便串口脚本解析。 */
+    rt_kprintf("[BRIGHTNESS][STATE] source=%u reason=%u als_snapshot_rc=%d\n",
+               (unsigned int)out->source,
+               (unsigned int)out->reason,
+               (int)snapshot.als_snapshot_rc);
+
+    /* age_ms 是策略计算该快照时的样本年龄。未知时显示 --。 */
+    if (out->age_known)
+    {
+        rt_kprintf("[BRIGHTNESS][ALS] age_known=1 age_ms=%u window=%u/3\n",
+                   (unsigned int)out->age_ms,
+                   (unsigned int)out->window_count);
+    }
+    else
+    {
+        rt_kprintf("[BRIGHTNESS][ALS] age_known=0 age_ms=-- window=%u/3\n",
+                   (unsigned int)out->window_count);
+    }
+
+    return RT_EOK;
+}
+
+MSH_CMD_EXPORT(brightness_diag, show latest brightness policy snapshot);
+
+#endif /* WATCH_APP_CONFIG_ENABLED */
+
+
 MSH_CMD_EXPORT(app_stats,
                 show application event queue statistics);
 MSH_CMD_EXPORT(task11_resources,

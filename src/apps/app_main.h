@@ -4,6 +4,7 @@
 #include "app_event.h"
 #include "config_service.h"
 #include "motion_types.h"
+#include "brightness_policy.h"
 
 #ifdef RT_USING_FINSH
 #include <finsh.h>
@@ -72,10 +73,20 @@ typedef struct
 } app_config_snapshot_t;
 
 
+/* app 最近一次发布的策略结果。published_tick 是发布时刻。 */
+typedef struct
+{
+    brightness_policy_output_t output;
+    rt_err_t als_snapshot_rc;  // 传感器快照复制的原始返回码
+    rt_tick_t published_tick;
+} app_brightness_snapshot_t;
+
+
 rt_err_t app_main_init(void);
 rt_err_t app_event_post(const app_event_t *event);
 //复制最近发布的应用配置及计步应用状态。
 rt_err_t app_config_get_snapshot(app_config_snapshot_t *out);
+rt_err_t app_brightness_get_snapshot(app_brightness_snapshot_t *out);
 // 由 UI 线程调用，返回本次设置动作的队列投递结果。
 rt_err_t app_settings_post_edit(config_edit_action_t action);
 #endif

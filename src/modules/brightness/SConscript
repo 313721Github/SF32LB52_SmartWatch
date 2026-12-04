@@ -1,0 +1,10 @@
+from building import *
+
+cwd = GetCurrentDir()
+group = DefineGroup(
+    'watch_brightness_module',
+    ['brightness_policy.c'],
+    depend=[''],
+    CPPPATH=[cwd],
+)
+Return('group')
