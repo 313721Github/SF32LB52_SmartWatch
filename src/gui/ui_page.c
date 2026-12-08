@@ -6073,6 +6073,11 @@ rt_err_t ui_page_on_touch_diag_enabled(void)
     return RT_EOK;
 }
 
+void ui_page_reset_product_touch(void)
+{
+    /* 清除设置按钮、菜单及弹层关闭捕获，并重置指针的按压序列。 */
+    ui_page_cancel_product_touch();
+}
 /*
  * 简介：复制通知显示状态，供串口诊断查询。
  * 输入：view为非空输出指针。

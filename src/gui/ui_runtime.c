@@ -6,6 +6,7 @@
 #include "lv_ex_data.h"
 #include "ui_touch_diag.h"
 #include "ui_notification.h"
+#include "ui_display.h"
 #include <string.h>
 
 #ifdef RT_USING_FINSH
@@ -41,6 +42,27 @@ static rt_mq_t g_ui_event_queue = RT_NULL;
 ALIGN(RT_ALIGN_SIZE)
 //ui线程栈
 static rt_uint8_t g_ui_thread_stack[UI_THREAD_STACK_SIZE];
+
+typedef struct
+{
+    lv_disp_t *disp;              /* 安装包装时绑定的显示器。 */
+    lv_timer_t *timer;            /* 该显示器原有的刷新 timer。 */
+    lv_timer_cb_t original_cb;    /* 安装包装前的 LVGL 刷新回调。 */
+    rt_bool_t invalidation_held;  /* 本模块是否扣过一次 invalidation 计数。 */
+} ui_lcd_refresh_gate_t;
+
+static ui_lcd_refresh_gate_t g_lcd_refresh_gate;
+
+static struct
+{
+    lv_indev_drv_t *driver;
+    void (*original_read)(lv_indev_drv_t *drv, lv_indev_data_t *data);
+    rt_bool_t applied_blocked;
+    rt_bool_t wait_for_release;
+    rt_bool_t reopen_tick_valid;
+    rt_tick_t reopen_tick;
+} g_ui_input_gate;
+
 
 //ui运行时上下文
 typedef struct
@@ -80,9 +102,12 @@ rt_err_t ui_event_post(const ui_event_t *event);                                
 
 //私有函数声明
 static void ui_thread_entry(void *parameter);                                                       //ui线程入口
+static void ui_runtime_touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data);                   //控制原始触摸样本能不能形成 LVGL 手势
+static rt_err_t ui_runtime_install_touch_read_gate(void);                                           //安装触摸读回调包装
+static void ui_runtime_sync_input_gate(void);                                                       //把显示状态机的门状态应用到 UI
 static void ui_runtime_record_error(ui_failure_stage_t stage,rt_err_t error);                       //记录第一处错误
 static void ui_runtime_set_state(ui_runtime_state_t state);                                         //设置运行状态
-static rt_err_t ui_runtime_notify(ui_runtime_event_t event,ui_failure_stage_t stage,rt_err_t error);    //生命周期通知
+static rt_err_t ui_runtime_notify(ui_runtime_event_t event,ui_failure_stage_t stage,rt_err_t error);//生命周期通知
 static rt_uint32_t ui_runtime_normalize_wait(rt_uint32_t handler_return_ms);                        //归一化等待时间
 static void ui_runtime_update_handler_stats(rt_uint32_t handler_return_ms,rt_uint32_t wait_ms);     //更新handler统计
 static rt_err_t ui_runtime_capture_display_info(void);                                              //捕获显示信息
@@ -95,6 +120,7 @@ static void ui_runtime_update_event_stats(
     rt_tick_t queue_latency_ticks,
     rt_tick_t complete_latency_ticks,
     rt_bool_t event_valid,
+    rt_bool_t input_suppressed,
     rt_err_t handle_result);                                                                        //更新事件统计
 static rt_err_t ui_runtime_page_action_handler(ui_action_t action,rt_tick_t request_tick,rt_uint32_t value,void *user_data);//页面动作回调函数
 static void ui_runtime_stat_increment(rt_uint32_t *counter);                                        //线程安全地增加一个32位统计计数
@@ -102,8 +128,12 @@ static rt_bool_t ui_event_is_valid(const ui_event_t *event);                    
 static void ui_runtime_release_event_queue(void);                                                   //队列清理函数
 static void ui_runtime_record_post_success(const ui_event_t *event);                                //记录一次成功投递的UI事件，并更新最大未完成事件数
 static rt_err_t ui_runtime_handle_notice_ready(rt_uint32_t request_id);                             //领取并处理一条已就绪的通知请求
+static void ui_runtime_lcd_refresh_cb(lv_timer_t *timer);                                           //在真正进入 LVGL 显示刷新前检查渲染门
+static void ui_runtime_sync_lcd_refresh_gate(void);                                                 //在 UI 循环中将面板事务的渲染标记同步到 LVGL
+static rt_bool_t ui_runtime_should_suppress_input(const ui_event_t *event);                         //判断已经进入 UI 队列的动作要不要执行
 #ifdef RT_USING_FINSH
 static int ui_event_stress(void);                                                                   //ui事件压力测试
+static int ui_display_diag(int argc, char **argv);                                                  //打印 UI 显示控制的最新诊断快照
 #endif
 //---------------------------------------------------------------公开函数---------------------------------------------------------------
 
@@ -373,6 +403,245 @@ rt_err_t ui_runtime_get_stats(ui_runtime_stats_t *stats)
 }
 
 //---------------------------------------------------------------私有函数---------------------------------------------------------------
+/*
+ * 简介：执行通过渲染门的 LVGL 刷新，并通知恢复事务。
+ * 输入：timer 为当前显示器的刷新定时器。
+ * 返回值：无。
+ * 说明：每次执行前检查门状态，恢复事务只放行一次刷新回调。
+ */
+static void ui_runtime_lcd_refresh_cb(lv_timer_t *timer)
+{
+    if (ui_display_render_blocked())
+    {
+        lv_timer_pause(timer);
+        return;
+    }
+
+    g_lcd_refresh_gate.original_cb(timer);
+    /* 回调返回仅表示本轮已提交，实际传输由恢复首帧凭据确认。 */
+    ui_display_panel_after_refresh();
+}
+
+/*
+ * 简介：将回调包装安装到当前显示器的原有刷新 timer。
+ * 返回值：安装成功返回 RT_EOK，找不到有效入口返回 -RT_ENOSYS。
+ *         已绑定的入口发生变化时返回 -RT_EBUSY。
+ * 说明：仅由 UI 线程在首轮 LVGL handler 之前调用。
+ */
+static rt_err_t ui_runtime_install_lcd_refresh_gate(void)
+{
+    ui_lcd_refresh_gate_t *gate = &g_lcd_refresh_gate;
+    lv_disp_t *disp = lv_disp_get_default();
+
+    if (disp == RT_NULL)
+    {
+        return -RT_ENOSYS;
+    }
+
+    lv_timer_t *timer = _lv_disp_get_refr_timer(disp);
+    if (timer == RT_NULL || timer->timer_cb == RT_NULL)
+    {
+        return -RT_ENOSYS;
+    }
+
+    /* 重复安装时确认仍是同一个显示器和同一个包装。 */
+    if (gate->timer != RT_NULL)
+    {
+        return (gate->disp == disp && gate->timer == timer &&
+                timer->timer_cb == ui_runtime_lcd_refresh_cb)
+               ? RT_EOK : -RT_EBUSY;
+    }
+
+    if (timer->timer_cb == ui_runtime_lcd_refresh_cb)
+    {
+        return -RT_EBUSY;
+    }
+
+    /* 先保存原回调，再安装包装，沿用 timer 原有的 user_data。 */
+    gate->disp = disp;
+    gate->timer = timer;
+    gate->original_cb = timer->timer_cb;
+    lv_timer_set_cb(timer, ui_runtime_lcd_refresh_cb);
+
+    return RT_EOK;
+}
+
+/*
+ * 简介：在 UI 循环中将面板事务的渲染标记同步到 LVGL。
+ * 说明：每次关门只扣一次 invalidation 计数，开门时配对归还。
+ *       恢复全屏刷新沿用原定时器和 LVGL 刷新管线。
+ */
+static void ui_runtime_sync_lcd_refresh_gate(void)
+{
+    ui_lcd_refresh_gate_t *gate = &g_lcd_refresh_gate;
+    const rt_bool_t blocked = ui_display_render_blocked();
+
+    if (gate->timer == RT_NULL || blocked == gate->invalidation_held)
+    {
+        return;
+    }
+
+    if (blocked)
+    {
+        /* 先阻止新增无效区，再暂停 timer。回调包装仍负责最后一道检查。 */
+        lv_disp_enable_invalidation(gate->disp, false);
+        gate->invalidation_held = RT_TRUE;
+        lv_timer_pause(gate->timer);
+        return;
+    }
+
+    /* 先归还本模块持有的计数，再按当前显示器尺寸登记全屏无效区。 */
+    lv_disp_enable_invalidation(gate->disp, true);
+    gate->invalidation_held = RT_FALSE;
+
+    const lv_coord_t width = lv_disp_get_hor_res(gate->disp);
+    const lv_coord_t height = lv_disp_get_ver_res(gate->disp);
+    if (width > 0 && height > 0)
+    {
+        const lv_area_t full_area =
+        {
+            .x1 = 0,
+            .y1 = 0,
+            .x2 = width - 1,
+            .y2 = height - 1
+        };
+        _lv_inv_area(gate->disp, &full_area);
+    }
+
+    /* 让下一轮 handler 运行原刷新回调。实际出屏完成由后端确认。 */
+    lv_timer_resume(gate->timer);
+    lv_timer_ready(gate->timer);
+}
+
+/*
+ * 简介：包装 LVGL 指针读取回调，在息屏和恢复期间屏蔽产品触摸。
+ * 输入：drv 为已安装包装的指针驱动，data 为本次读取结果。
+ * 返回值：无。通过 data 向 LVGL 交付过滤后的触摸样本。
+ * 说明：仅由 UI 线程中的 LVGL 输入定时器调用。安装时须先保存原 read_cb。
+ */
+static void ui_runtime_touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
+{
+    /* 持续调用 SDK 原回调消费触摸缓冲，保留原有的 continue_reading。 */
+    g_ui_input_gate.original_read(drv, data);
+
+    if (g_ui_input_gate.applied_blocked)
+    {
+        /* 关门期间只向 LVGL 报告释放，按下和移动都不形成页面手势。 */
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    if (g_ui_input_gate.wait_for_release)
+    {
+        /* 先看原始触摸状态，再把本次样本作为释放交给 LVGL。 */
+        if (data->state == LV_INDEV_STATE_RELEASED &&
+            !data->continue_reading)
+        {
+            /* 真实释放且本批已读完，下一次读取可交付新手势。 */
+            g_ui_input_gate.wait_for_release = RT_FALSE;
+        }
+
+        data->state = LV_INDEV_STATE_RELEASED;
+    }
+}
+
+/*
+ * 简介：将输入门包装安装到当前显示器的指针读取回调。
+ * 输入：无。使用 LVGL 当前默认显示器。
+ * 返回值：成功 RT_EOK，入口不可用 -RT_ENOSYS，绑定冲突 -RT_EBUSY。
+ * 说明：仅由 UI 线程在首次 LVGL handler 前调用。
+ */
+static rt_err_t ui_runtime_install_touch_read_gate(void)
+{
+    lv_disp_t *disp = lv_disp_get_default();
+    lv_indev_t *indev = RT_NULL;
+    lv_indev_drv_t *driver = RT_NULL;
+
+    if (disp == RT_NULL)
+    {
+        return -RT_ENOSYS;
+    }
+
+    while ((indev = lv_indev_get_next(indev)) != RT_NULL)
+    {
+        lv_indev_drv_t *candidate = indev->driver;
+
+        if (candidate == RT_NULL ||
+            candidate->disp != disp ||
+            lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
+        {
+            continue;
+        }
+
+        /* 确认唯一指针后再安装，避免只包装其中一条输入路径。 */
+        if (driver != RT_NULL)
+        {
+            return -RT_EBUSY;
+        }
+
+        driver = candidate;
+    }
+
+    if (driver == RT_NULL || driver->read_cb == RT_NULL)
+    {
+        return -RT_ENOSYS;
+    }
+
+    if (g_ui_input_gate.driver != RT_NULL)
+    {
+        /* 重复安装只核对原绑定，避免把包装自身保存成原回调。 */
+        return (g_ui_input_gate.driver == driver &&
+                driver->read_cb == ui_runtime_touch_read_cb)
+               ? RT_EOK : -RT_EBUSY;
+    }
+
+    if (driver->read_cb == ui_runtime_touch_read_cb)
+    {
+        return -RT_EBUSY;
+    }
+
+    g_ui_input_gate.driver = driver;
+    g_ui_input_gate.original_read = driver->read_cb;
+    driver->read_cb = ui_runtime_touch_read_cb;
+    return RT_EOK;
+}
+
+/*
+ * 简介：将显示状态机的输入门同步到 UI 运行时。
+ * 输入：无。从显示模块读取目标门状态，并读取当前单调 tick。
+ * 返回值：无。门状态切换时更新触摸捕获和旧输入时间边界。
+ * 说明：由 UI 线程在每轮 LVGL handler 前调用，避免在触摸回调中重置输入。
+ */
+static void ui_runtime_sync_input_gate(void)
+{
+    const rt_bool_t blocked = ui_display_input_blocked();
+    const rt_tick_t now = rt_tick_get();
+
+    if (g_ui_input_gate.reopen_tick_valid &&
+        (rt_tick_t)(now - g_ui_input_gate.reopen_tick) >= RT_TICK_MAX / 2U)
+    {
+        /* 超出无符号半周期比较窗口，旧 UI 事件早已完成消费。 */
+        g_ui_input_gate.reopen_tick_valid = RT_FALSE;
+    }
+
+    if (blocked == g_ui_input_gate.applied_blocked)
+    {
+        return;
+    }
+
+    /* 只在关门或开门的边沿清理旧捕获，保持正常触摸序列完整。 */
+    g_ui_input_gate.applied_blocked = blocked;
+    ui_page_reset_product_touch();
+
+    if (!blocked)
+    {
+        /* 恢复后先消化残留触摸，再收下一次完整操作。 */
+        g_ui_input_gate.wait_for_release = RT_TRUE;
+        /* 记录逻辑开门时刻，供队列消费者丢弃恢复前生成的输入。 */
+        g_ui_input_gate.reopen_tick = now;
+        g_ui_input_gate.reopen_tick_valid = RT_TRUE;
+    }
+}
 
 /*简介：ui线程入口
   输入：parameter:用户参数
@@ -456,6 +725,65 @@ static void ui_thread_entry(void *parameter)
         ui_runtime_thread_fail(UI_FAILURE_PAGE_CREATE, result);
         return;
     }
+
+    /*
+     * 页面和触摸诊断对象已创建，从这里开始由 UI 线程维护显示控制状态。
+     * 初始化面板事务、亮度轮询时基和首份诊断快照。
+     * 此时面板状态为 UNKNOWN，两道门默认开放，保留正常显示和输入。
+     */
+    ui_display_init(rt_tick_get());
+    /*
+     * 安装刷新门。找到默认显示器现有的刷新 timer，保存它的原回调，
+     * 再把 timer 回调替换为 ui_runtime_lcd_refresh_cb()。
+     *
+     * 开门时，包装回调继续执行原刷新逻辑。关门时，包装回调先检查门状态，
+     * 暂停 timer 并跳过本次刷新。即使 LVGL 因对象变化重新唤起 timer，
+     * 也会在进入原刷新回调前再次检查门状态。
+     *
+     * 安装只接管回调入口。已提交的 EPIC、FB 和 LCD 工作仍由原管线收尾。
+     */
+    const rt_err_t refresh_gate_rc = ui_runtime_install_lcd_refresh_gate();
+    if (refresh_gate_rc != RT_EOK)
+    {
+        /* 保留具体安装错误，继续现有的 UI 启动流程。 */
+        rt_kprintf("[UI][DISPLAY][REFRESH_GATE] rc=%d\n", (int)refresh_gate_rc);
+    }
+
+    /*
+     * 安装触摸读取门。遍历绑定到当前显示器的输入设备，确认只有一个指针设备，
+     * 保存它原来的 read_cb，再换成 ui_runtime_touch_read_cb()。
+     *
+     * 包装回调始终先调用 SDK 原读取函数，使触摸缓冲继续被消费。
+     * 关门时只向 LVGL 报告释放。重新开门后，等到读到真实释放且本批样本
+     * 已消费完，再允许下一次手势进入页面，避免旧手势在恢复时误点。
+     */
+    const rt_err_t touch_gate_rc = ui_runtime_install_touch_read_gate();
+    if (touch_gate_rc != RT_EOK)
+    {
+        /* 保留具体安装错误，继续现有的 UI 启动流程。 */
+        rt_kprintf("[UI][DISPLAY][TOUCH_GATE] rc=%d\n", (int)touch_gate_rc);
+    }
+
+    ui_display_set_gate_results(refresh_gate_rc, touch_gate_rc);
+    /*
+     * 首次运行 LVGL handler 前，先推进一轮显示控制，再同步两道门。
+     * step() 回收已受理的亮度结果，按轮询周期读取策略目标，
+     * 推进面板事务，并在满足条件时提交最新亮度目标。
+     */
+    ui_display_step(rt_tick_get());
+
+    /*
+     * 将渲染门同步到 LVGL。关门时暂停刷新并禁止登记新的无效区，
+     * 开门时恢复无效区登记并请求一次全屏重绘。
+     */
+    ui_runtime_sync_lcd_refresh_gate();
+
+    /*
+     * 将输入门同步到触摸包装和页面。只在关门或开门时清理旧按压捕获，
+     * 开门时记录恢复 tick，供事件消费者过滤恢复前排队的旧动作。
+     */
+    ui_runtime_sync_input_gate();
+
     /*
      * 第一次handler：
      * TODO 1：调用lv_timer_handler()。
@@ -492,6 +820,11 @@ static void ui_thread_entry(void *parameter)
 
     while (1)
     {
+
+        /* 到期时读取一次 app 目标，随后继续正常处理 LVGL。 */
+        ui_display_step(rt_tick_get());
+        ui_runtime_sync_lcd_refresh_gate();
+        ui_runtime_sync_input_gate();
         /*
         * 1. 运行LVGL定时处理器。
         *
@@ -619,6 +952,56 @@ static void ui_thread_entry(void *parameter)
     }
 }
 
+/*
+ * 简介：判断一条已出队的输入事件是否应被门控。
+ * 输入：event 为已通过合法性检查的 UI 事件。
+ * 返回值：RT_TRUE 表示消耗该事件并跳过页面分发，RT_FALSE 表示继续正常分发。
+ * 说明：仅 UI 线程在事件分发前调用。使用恢复 tick 识别输入门打开前的旧动作。
+ */
+static rt_bool_t ui_runtime_should_suppress_input(const ui_event_t *event)
+{
+    /* 只门控会操作页面的输入。通知到达等业务事件继续正常分发。 */
+    switch (event->type)
+    {
+        case UI_ACTION_HOME:
+        case UI_ACTION_BACK:
+        case UI_ACTION_OPEN_MENU:
+        case UI_ACTION_SWIPE_LEFT:
+        case UI_ACTION_SWIPE_RIGHT:
+        case UI_ACTION_OPEN_DETAIL:
+        case UI_ACTION_TOUCH_DIAG_ENABLE:
+        case UI_ACTION_TOUCH_DIAG_DISABLE:
+            break;
+
+        case UI_ACTION_NOTICE_CLOSE:
+            /* 只拦截触摸发起的关闭，保留非触摸来源的关闭语义。 */
+            if (event->source != UI_EVENT_SOURCE_TOUCH)
+            {
+                return RT_FALSE;
+            }
+            break;
+
+        default:
+            return RT_FALSE;
+        }
+
+        /* 关闭期间直接拦截上述动作，开门后才检查入队时间。 */
+        if (ui_display_input_blocked())
+        {
+            return RT_TRUE;
+        }
+
+    /* KEY1 可能先在 app 队列中等待一轮，按事件产生时间判定。 */
+    const rt_tick_t input_tick = (event->source == UI_EVENT_SOURCE_KEY)
+                               ? event->key_event_tick
+                               : event->tick;
+
+    /* 无符号差值兼容回绕。同一 tick 按旧输入处理。 */
+    return g_ui_input_gate.reopen_tick_valid &&
+           (rt_tick_t)(g_ui_input_gate.reopen_tick - input_tick)
+               < RT_TICK_MAX / 2U;
+}
+
 /* 简介：处理一条已经从ui_evt成功取出的UI事件
  * 输入：event：ui事件
  * 返回值：rt_err_t：错误类型
@@ -632,6 +1015,7 @@ static rt_err_t ui_runtime_handle_event(const ui_event_t *event)
     rt_tick_t complete_latency_ticks;
     rt_bool_t event_valid;
     rt_err_t handle_result;
+    rt_bool_t input_suppressed = RT_FALSE;  //每条出队事件独立判断
 
 
     /*
@@ -664,6 +1048,13 @@ static rt_err_t ui_runtime_handle_event(const ui_event_t *event)
          * 防止错误动作访问LVGL页面对象。
          */
         handle_result = -RT_EINVAL;
+    }
+    else if (ui_runtime_should_suppress_input(event))
+    {
+        /* 合法事件已消费，按门控策略忽略。继续走统一出队统计。 */
+        handle_result = RT_EOK;
+         /* 合法事件已消费。统一统计时按门控终态记账。 */
+        input_suppressed = RT_TRUE;
     }
     else
     {
@@ -765,6 +1156,7 @@ static rt_err_t ui_runtime_handle_event(const ui_event_t *event)
         queue_latency_ticks,
         complete_latency_ticks,
         event_valid,
+        input_suppressed,
         handle_result);
 
     /*
@@ -775,12 +1167,13 @@ static rt_err_t ui_runtime_handle_event(const ui_event_t *event)
     {
         rt_kprintf(
             "[UI][INPUT] source=%d action=%d "
-            "queue_ticks=%u complete_ticks=%u result=%d\n",
+            "queue_ticks=%u complete_ticks=%u result=%d suppressed=%d\n",
             (int)event->source,
             (int)event->type,
             (unsigned int)queue_latency_ticks,
             (unsigned int)complete_latency_ticks,
-            (int)handle_result);
+            (int)handle_result,
+            (int)input_suppressed);
     }
     return handle_result;
 
@@ -805,6 +1198,7 @@ static void ui_runtime_update_event_stats(
     rt_tick_t queue_latency_ticks,
     rt_tick_t complete_latency_ticks,
     rt_bool_t event_valid,
+    rt_bool_t input_suppressed,
     rt_err_t handle_result)
 {
     rt_base_t level;
@@ -887,6 +1281,10 @@ static void ui_runtime_update_event_stats(
          */
         g_ui_runtime_context.stats.invalid++;
     }
+    else if (input_suppressed == RT_TRUE)
+    {
+        g_ui_runtime_context.stats.input_suppressed++;
+    }
     else if (handle_result == RT_EOK)
     {
         /* 合法事件已经由ui_page成功处理。 */
@@ -910,7 +1308,7 @@ static void ui_runtime_update_event_stats(
  */
 static rt_err_t ui_runtime_page_action_handler(ui_action_t action,rt_tick_t request_tick, rt_uint32_t value, void *user_data)
 {
-    ui_event_t event;
+    ui_event_t event = {0};
 
     (void)user_data;
 
@@ -1397,7 +1795,7 @@ static int ui_event_stress(void)
     ui_runtime_stats_t after_burst;
     ui_runtime_stats_t after_drain;
     ui_runtime_stats_t final_stats;
-    ui_event_t event;
+    ui_event_t event = {0};
     rt_err_t result;
     rt_uint32_t index;
     rt_uint32_t send_success;
@@ -1911,8 +2309,12 @@ static int ui_stats(void)
         (unsigned int)stats.invalid,
         (unsigned int)stats.handled,
         (unsigned int)stats.handle_fail);
-
+    /* 从同一份统计快照输出输入门的累计拦截次数。 */
     rt_kprintf(
+        "[UI][EVENT] input_suppressed=%u\n",
+        (unsigned int)stats.input_suppressed);
+
+        rt_kprintf(
         "[UI][EVENT] late=%u recv_fail=%u "
         "last_latency_ticks=%u max_latency_ticks=%u\n",
         (unsigned int)stats.late,
@@ -2197,6 +2599,233 @@ static rt_err_t ui_runtime_handle_notice_ready(rt_uint32_t request_id)
 }
 
 #ifdef RT_USING_FINSH
+#if UI_DISPLAY_PANEL_TEST_ENABLED
+#define UI_DISPLAY_DIAG_USAGE "usage: ui_display_diag status|off|on|off_live|fault_off|test_status\n"
+
+/* 每行只放一组证据，保持 FINSH 输出有界。seq=0 表示该事件尚未记录。 */
+static void ui_display_diag_test_event(const char *group, const char *name,
+                                       const lcd_panel_test_event_t *event)
+{
+    rt_kprintf("[UI][DISPLAY][%s] %s seq=%u tick=%u\n", group, name,
+               (unsigned int)event->seq, (unsigned int)event->tick);
+}
+
+static void ui_display_diag_test_sample(const char *name,
+                                        const lcd_panel_test_draw_sample_t *sample)
+{
+    rt_kprintf("[UI][DISPLAY][LIVE] %s status=0x%08X single=0x%08X\n",
+               name, (unsigned int)sample->status, (unsigned int)sample->lcd_single);
+    rt_kprintf("[UI][DISPLAY][LIVE] %s busy=%d irq_done=%d irq_error=%d\n",
+               name, (int)sample->pixel_busy, (int)sample->irq_done,
+               (int)sample->irq_error);
+}
+
+static void ui_display_diag_test_off(const char *group, const lcd_panel_test_off_t *off)
+{
+    rt_kprintf("[UI][DISPLAY][%s] ui_id=%u sdk_id=%u fence=%u\n", group,
+               (unsigned int)off->ui_id, (unsigned int)off->sdk_id,
+               (unsigned int)off->fence_id);
+    ui_display_diag_test_event(group, "queued", &off->queued);
+    ui_display_diag_test_event(group, "execute", &off->execute);
+    ui_display_diag_test_event(group, "injected", &off->injected);
+    ui_display_diag_test_event(group, "done", &off->done);
+    ui_display_diag_test_event(group, "taken", &off->taken);
+    rt_kprintf("[UI][DISPLAY][%s] result_id=%u op=%d rc=%d raw_0a=0x%02X\n",
+               group, (unsigned int)off->result.request_id, (int)off->result.op,
+               (int)off->result.rc, (unsigned int)off->result.raw_0a);
+    rt_kprintf("[UI][DISPLAY][%s] valid=%d output=%d write=%d fault=%d\n",
+               group, (int)off->result.readback_valid, (int)off->result.output,
+               (int)off->result.write_may_have_run, (int)off->result.bus_fault);
+}
+
+static int ui_display_diag_test_status(void)
+{
+    ui_panel_test_arm_t arm;
+    lcd_panel_test_snapshot_t sdk;
+    rt_err_t rc = ui_display_test_get_arm(&arm);
+    if (rc == RT_EOK)
+        rc = lcd_panel_test_get_snapshot(&sdk);
+    if (rc != RT_EOK)
+    {
+        rt_kprintf("[UI][DISPLAY][TEST_STATUS] rc=%d\n", (int)rc);
+        return (int)rc;
+    }
+
+    /* UI 与 SDK 分别复制自身快照。跨记录关联使用 UI ID。 */
+    rt_kprintf("[UI][DISPLAY][TEST_ARM] state=%d ui_id=%u armed=%u window=%u\n",
+               (int)arm.state, (unsigned int)arm.ui_id, (unsigned int)arm.armed_tick,
+               (unsigned int)arm.window_ticks);
+    rt_kprintf("[UI][DISPLAY][LIVE] ui_id=%u draw_seq=%u\n",
+               (unsigned int)sdk.live.ui_id, (unsigned int)sdk.live.draw_seq);
+    ui_display_diag_test_sample("before", &sdk.live.before);
+    ui_display_diag_test_sample("after", &sdk.live.after);
+    ui_display_diag_test_event("LIVE", "offer", &sdk.live.offer);
+    ui_display_diag_test_event("LIVE", "irq", &sdk.live.irq);
+    ui_display_diag_test_event("LIVE", "fb_released", &sdk.live.fb_released);
+    ui_display_diag_test_off("LIVE_OFF", &sdk.live_off);
+    ui_display_diag_test_off("FAIL_OFF", &sdk.fail_off);
+    rt_kprintf("[UI][DISPLAY][TEST_PAINT] completed=%u errors=%u\n",
+               (unsigned int)sdk.paint_completed, (unsigned int)sdk.paint_errors);
+    return RT_EOK;
+}
+#else
+#define UI_DISPLAY_DIAG_USAGE "usage: ui_display_diag status|off|on\n"
+#endif
+
+/*
+ * 简介：打印显示控制快照，或向 UI 线程提交面板开关请求。
+ * 输入：argc 和 argv 为 Shell 参数，子命令为 status、off 或 on。
+ * 返回值：成功 RT_EOK，失败返回参数错误或实际接口错误码。
+ * 说明：off/on 只返回受理 ID，状态及终态由 status 查询，输出在临界区外。
+ */
+static int ui_display_diag(int argc, char **argv)
+{
+    ui_display_snapshot_t snapshot;
+    rt_err_t rc;
+
+    if (argc != 2 || argv == RT_NULL || argv[1] == RT_NULL)
+    {
+        rt_kprintf(UI_DISPLAY_DIAG_USAGE);
+        return -RT_EINVAL;
+    }
+
+#if UI_DISPLAY_PANEL_TEST_ENABLED
+    if (strcmp(argv[1], "off_live") == 0)
+    {
+        rc = ui_display_test_arm_live();
+        rt_kprintf("[UI][DISPLAY][TEST_ARM] rc=%d\n", (int)rc);
+        return (int)rc;
+    }
+    if (strcmp(argv[1], "fault_off") == 0)
+    {
+        rt_uint32_t id = 0U;
+        rc = ui_display_test_request_fault_off(&id);
+        rt_kprintf("[UI][DISPLAY][TEST_FAULT] id=%u rc=%d\n",
+                   (unsigned int)id, (int)rc);
+        return (int)rc;
+    }
+    if (strcmp(argv[1], "test_status") == 0)
+        return ui_display_diag_test_status();
+#endif
+
+    if (strcmp(argv[1], "status") != 0)
+    {
+        ui_display_power_t power;
+        rt_uint32_t request_id = 0U;
+
+        if (strcmp(argv[1], "off") == 0)
+        {
+            power = UI_DISPLAY_POWER_OFF;
+        }
+        else if (strcmp(argv[1], "on") == 0)
+        {
+            power = UI_DISPLAY_POWER_ON;
+        }
+        else
+        {
+            rt_kprintf(UI_DISPLAY_DIAG_USAGE);
+            return -RT_EINVAL;
+        }
+
+        /* Shell 只提交值请求，驱动调用和门控切换由 UI 线程推进。 */
+        rc = ui_display_request_power(power, &request_id);
+        rt_kprintf("[UI][DISPLAY][REQUEST] power=%d id=%u rc=%d\n",
+                   (int)power, (unsigned int)request_id, (int)rc);
+        return (int)rc;
+    }
+
+    rc = ui_display_get_snapshot(&snapshot);
+    if (rc != RT_EOK)
+    {
+        rt_kprintf("[UI][DISPLAY][SNAPSHOT] rc=%d\n", (int)rc);
+        return (int)rc;
+    }
+
+    rt_kprintf("[UI][DISPLAY][STATE] state=%d power_req=%d backend_rc=%d\n",
+               (int)snapshot.state,
+               (int)snapshot.requested_power,
+               (int)snapshot.backend_rc);
+
+    rt_kprintf("[UI][DISPLAY][PANEL] phase=%u driver_id=%u confirmed=%d\n",
+            (unsigned int)snapshot.panel_phase,
+            (unsigned int)snapshot.panel_driver_id,
+            (int)snapshot.confirmed_power);
+
+    /* 将 SDK 命令终态和首帧统计分行输出，便于关联请求和回收。 */
+    rt_kprintf("[UI][DISPLAY][PANEL_IO] fence=%u raw_0a=0x%02X valid=%d "
+               "sdk_rc=%d cleanup_rc=%d fault=%d\n",
+               (unsigned int)snapshot.panel_fence_id,
+               (unsigned int)snapshot.panel_raw_0a,
+               (int)snapshot.panel_readback_valid,
+               (int)snapshot.panel_sdk_rc,
+               (int)snapshot.panel_cleanup_rc,
+               (int)snapshot.panel_bus_fault);
+
+    rt_kprintf("[UI][DISPLAY][FRAME] ticket=%u submits=%u completed=%u "
+               "lcd_errors=%u fb_errors=%u\n",
+               (unsigned int)snapshot.panel_frame_ticket,
+               (unsigned int)snapshot.panel_frame_submits,
+               (unsigned int)snapshot.panel_frame_completed,
+               (unsigned int)snapshot.panel_frame_lcd_errors,
+               (unsigned int)snapshot.panel_frame_fb_errors);
+
+    rt_kprintf("[UI][DISPLAY][GATE] render_blocked=%d input_blocked=%d\n",
+            (int)snapshot.render_blocked,
+            (int)snapshot.input_blocked);
+
+    rt_kprintf("[UI][DISPLAY][CAP] refresh_gate_rc=%d touch_gate_rc=%d "
+               "power_backend_rc=%d\n",
+               (int)snapshot.refresh_gate_rc,
+               (int)snapshot.touch_gate_rc,
+               (int)snapshot.power_backend_rc);
+
+    rt_kprintf("[UI][DISPLAY][TARGET] valid=%d pct=%u seq=%u policy_rc=%d\n",
+               (int)snapshot.target_valid,
+               (unsigned int)snapshot.target_pct,
+               (unsigned int)snapshot.target_seq,
+               (int)snapshot.policy_rc);
+
+    if (snapshot.applied_valid)
+    {
+        rt_kprintf("[UI][DISPLAY][APPLIED] valid=1 pct=%u seq=%u\n",
+                   (unsigned int)snapshot.applied_pct,
+                   (unsigned int)snapshot.applied_target_seq);
+    }
+    else
+    {
+        rt_kprintf("[UI][DISPLAY][APPLIED] valid=0 pct=--\n");
+    }
+    rt_kprintf("[UI][DISPLAY][BR] id=%u seq=%u stage=%u outcome=%d rc=%d\n",
+               (unsigned int)snapshot.brightness_result.request_id,
+               (unsigned int)snapshot.brightness_target_seq,
+               (unsigned int)snapshot.brightness_stage,
+               (int)snapshot.brightness_result.outcome,
+               (int)snapshot.brightness_result.error);
+
+    if (snapshot.brightness_readback_valid)
+    {
+        rt_kprintf("[UI][DISPLAY][RAW] expected=0x%02X readback=0x%02X valid=1 bus_fault=%d\n",
+                   (unsigned int)snapshot.brightness_expected_raw,
+                   (unsigned int)snapshot.brightness_readback_raw,
+                   (int)snapshot.brightness_bus_fault);
+    }
+    else
+    {
+        rt_kprintf("[UI][DISPLAY][RAW] expected=0x%02X readback=-- valid=0 bus_fault=%d\n",
+                   (unsigned int)snapshot.brightness_expected_raw,
+                   (int)snapshot.brightness_bus_fault);
+    }
+
+    rt_kprintf("[UI][DISPLAY][RESULT] id=%u outcome=%d rc=%d first=%d\n",
+               (unsigned int)snapshot.last_result.request_id,
+               (int)snapshot.last_result.outcome,
+               (int)snapshot.last_result.error,
+               (int)snapshot.first_error);
+
+    return RT_EOK;
+}
+
+MSH_CMD_EXPORT(ui_display_diag, show UI display status or request panel on off);
 
 MSH_CMD_EXPORT(
     ui_stats,

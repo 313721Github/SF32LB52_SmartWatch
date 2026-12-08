@@ -83,6 +83,7 @@ typedef struct
     rt_uint32_t invalid;                    //事件类型或来源非法
     rt_uint32_t handled;                    //页面处理成功的次数
     rt_uint32_t handle_fail;                //页面处理入口返回失败的次数
+    rt_uint32_t input_suppressed;           //已成功出队、被输入门拦截的合法事件数
     rt_uint32_t late;                       //消费延迟超过约定阈值的次数
     rt_uint32_t recv_fail;                  //接收失败次数，除-RT_ETIMEOUT外的接收错误次数
 

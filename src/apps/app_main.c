@@ -135,7 +135,7 @@ static void app_thread_entry(void *parameter);          //g_app_thread线程入�
 static void app_handle_event(const app_event_t *event); //接收消息后的处理函数
 static rt_err_t app_indicator_selftest(void);            //RGB自检
 static rt_err_t indicator_selftest(void);                //向队列投递RGB自检
-static rt_err_t app_request_ui_action(ui_action_t action,ui_event_source_t source,rt_uint32_t value);    //构造局部ui_event_t
+static rt_err_t app_request_ui_action(ui_action_t action,ui_event_source_t source,rt_uint32_t value ,rt_tick_t key_event_tick);    //构造局部ui_event_t
 
 static void app_record_post_attempt(void);
 static void app_record_post_success(void);
@@ -741,7 +741,7 @@ static void app_handle_event(const app_event_t *event)
                 */
                 rt_kprintf("[APP][KEY1] OPEN_MENU short press\n");
                 //进行ui动作
-                ui_result=app_request_ui_action(UI_ACTION_OPEN_MENU,UI_EVENT_SOURCE_KEY,0u);
+                ui_result=app_request_ui_action(UI_ACTION_OPEN_MENU,UI_EVENT_SOURCE_KEY,0U,event->tick);
                 if(ui_result!=RT_EOK)
                 {
                     rt_kprintf("[APP][KEY1][WARN] ui action failed:%d\n",(int)ui_result);
@@ -794,7 +794,7 @@ static void app_handle_event(const app_event_t *event)
             if(event->source==APP_EVENT_SOURCE_KEY1)
             {
                 rt_kprintf("[APP][KEY1] long press -> UI BACK\n");
-                ui_result=app_request_ui_action(UI_ACTION_BACK,UI_EVENT_SOURCE_KEY,0U);
+                ui_result=app_request_ui_action(UI_ACTION_BACK,UI_EVENT_SOURCE_KEY,0U,event->tick);
                 if(ui_result!=RT_EOK)
                 {
                     rt_kprintf("[APP][KEY1][WARN] ui action failed:%d\n",ui_result);
@@ -1564,12 +1564,13 @@ static rt_err_t indicator_selftest(void)
  *     RT_EOK：事件成功进入UI队列
  *     其他：ui_event_post()返回的真实错误码
  */
-static rt_err_t app_request_ui_action(ui_action_t action,ui_event_source_t source,rt_uint32_t value)
+static rt_err_t app_request_ui_action(ui_action_t action,ui_event_source_t source,rt_uint32_t value,rt_tick_t key_event_tick)
 {
     ui_event_t event =
     {
         .type = action,
         .source = source,
+        .key_event_tick = key_event_tick,
 
         /*
          * 重要：任务11测量的是统一语义进入UI路径，

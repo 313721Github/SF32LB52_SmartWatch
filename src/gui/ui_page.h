@@ -117,5 +117,7 @@ rt_err_t ui_page_notification_present(const ui_notice_message_t *message, ui_not
 rt_err_t ui_page_notification_close(uint32_t expected_id, ui_notice_close_reason_t reason);
 /* 仅UI线程在触摸诊断由关闭变为启用后调用。 */
 rt_err_t ui_page_on_touch_diag_enabled(void);
+
+void ui_page_reset_product_touch(void);
 rt_err_t ui_page_get_notice_view(ui_notice_view_t *view);   //复制通知显示状态，供串口诊断查询
 #endif

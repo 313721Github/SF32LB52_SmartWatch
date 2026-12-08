@@ -40,6 +40,7 @@ typedef struct
     ui_event_source_t source;
     rt_tick_t tick;
     rt_uint32_t value;
+    rt_tick_t key_event_tick; /* KEY1 短按或长按事件产生时的原始单调 tick。 */
 } ui_event_t;
 
 
