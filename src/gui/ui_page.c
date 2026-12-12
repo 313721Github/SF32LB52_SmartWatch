@@ -272,6 +272,7 @@ static void ui_page_settings_format_values(char *text, size_t capacity, const ch
 static const char *ui_page_settings_save_text(const app_config_snapshot_t *s);// 按阶段、待办和实际值判定保存状态。目标代际变化不等于新写入
 static const char *ui_page_settings_motion_text(const app_config_snapshot_t *s);//计步实况从运动服务读回。应用进度单独显示，便于观察过渡和失败
 static const char *ui_page_settings_apply_text(app_motion_apply_state_t state); // 将 app 的计步应用阶段映射成页面文案
+static const char *ui_page_settings_auto_off_text(const app_config_snapshot_t *s);   // 根据配置目标和电源快照生成自动息屏状态文本
 static void ui_page_settings_render_feedback(const app_config_snapshot_t *s);   // 本地投递结果和 app 累计接纳结果分别显示
 //---------------------------------------------------------------公开函数---------------------------------------------------------------
 
@@ -4374,10 +4375,42 @@ static const char *ui_page_settings_apply_text(app_motion_apply_state_t state)
     }
 }
 
+/* 用配置目标解释用户的选择，用电源快照确认策略实际采用的期限。 */
+static const char *ui_page_settings_auto_off_text(const app_config_snapshot_t *s)
+{
+    if (s->source == APP_CFG_SOURCE_WAIT)
+    {
+        return "自动息屏：等待配置";
+    }
+
+    const uint32_t seconds = s->target.screen_off_timeout_s;
+    if (seconds == 0U)
+    {
+        return "自动息屏关闭";
+    }
+
+    app_power_snapshot_t power;
+    const rt_err_t rc = app_power_get_snapshot(&power);
+    if (rc == -RT_ENOSYS)
+    {
+        return "自动息屏不可用";
+    }
+    if (rc != RT_EOK || power.configured_timeout_s != seconds)
+    {
+        return "自动息屏：等待同步";
+    }
+
+    if (!power.idle_enabled)
+    {
+        return "自动息屏待唤醒接入";
+    }
+    return "自动息屏已启用";
+}
+
 // 本地投递结果和 app 累计接纳结果分别显示。
 static void ui_page_settings_render_feedback(const app_config_snapshot_t *s)
 {
-    char text[320];
+    char text[384];
     char post[48];
     char edit[96];
 
@@ -4409,13 +4442,14 @@ static void ui_page_settings_render_feedback(const app_config_snapshot_t *s)
 
     rt_snprintf(text, sizeof(text),
                 "%s\n%s\n%s\n加载原因 %u  启动 %d  读取 %d  保存 %d\n"
-                "计步实况 %s  %s (%d)",
+                "计步实况 %s  %s (%d)\n%s",
                 post, edit, ui_page_settings_save_text(s),
                 (unsigned int)s->load_reason, (int)s->cfg_start_rc,
                 s->load_error, s->save_error,
                 ui_page_settings_motion_text(s),
                 ui_page_settings_apply_text(s->motion_apply_state),
-                (int)s->motion_apply_rc);
+                (int)s->motion_apply_rc,
+                ui_page_settings_auto_off_text(s));
     ui_page_settings_set_text(g_ui_page_context.settings_feedback_label, text);
 }
 
@@ -4594,6 +4628,12 @@ static void ui_page_settings_event_cb(lv_event_t *event)
         s.cfg_phase != CONFIG_SERVICE_READY || s.source == APP_CFG_SOURCE_WAIT)
     {
         ui_page_refresh_settings();
+        return;
+    }
+
+    /* 设置编辑直接投递给 App，这里复查最后读样后可能关闭的输入门。 */
+    if (app_power_input_gate_get().blocked)
+    {
         return;
     }
 

@@ -5,6 +5,7 @@
 #include "config_service.h"
 #include "motion_types.h"
 #include "brightness_policy.h"
+#include "power_policy.h"
 
 #ifdef RT_USING_FINSH
 #include <finsh.h>
@@ -81,6 +82,30 @@ typedef struct
     rt_tick_t published_tick;
 } app_brightness_snapshot_t;
 
+typedef struct
+{
+    power_state_t state;
+    power_policy_record_t active;   // 当前转换。ui_id 为 0 表示 UI 尚未受理。
+    power_policy_record_t last;     // 最近一笔已收尾转换，保留首次判定。
+    uint32_t configured_timeout_s;  // 设置服务提供的目标秒数。
+    uint32_t effective_idle_ticks;  // 实际交给策略的期限，0 表示禁用。
+    bool idle_enabled;
+    bool input_ready;               // UI 的输入门和刷新门已实际开放。
+    bool release_pending;           // 触摸包装仍在等待真实释放。
+    bool manual_busy;               // 最近一条已消费的手动命令是否与转换冲突。
+    rt_err_t ui_snapshot_rc;
+    rt_err_t last_submit_rc;
+    rt_tick_t published_tick;
+} app_power_snapshot_t;
+
+
+typedef struct
+{
+    rt_bool_t blocked;            /* app 当前是否隔离物理输入。 */
+    rt_bool_t reopen_tick_valid;  /* 转换结束时是否记录了恢复交互的时刻。 */
+    rt_tick_t reopen_tick;
+} app_power_input_gate_t;
+
 
 rt_err_t app_main_init(void);
 rt_err_t app_event_post(const app_event_t *event);
@@ -89,4 +114,10 @@ rt_err_t app_config_get_snapshot(app_config_snapshot_t *out);
 rt_err_t app_brightness_get_snapshot(app_brightness_snapshot_t *out);
 // 由 UI 线程调用，返回本次设置动作的队列投递结果。
 rt_err_t app_settings_post_edit(config_edit_action_t action);
+
+/* RT_EOK 表示 app 队列已接纳，UI 是否受理需查快照。 */
+rt_err_t app_power_post_manual(power_command_t command);
+rt_err_t app_power_get_snapshot(app_power_snapshot_t *out);
+rt_bool_t app_power_touch_sample(rt_bool_t pressed, rt_bool_t more, rt_bool_t ui_blocked, rt_tick_t tick);
+app_power_input_gate_t app_power_input_gate_get(void);
 #endif

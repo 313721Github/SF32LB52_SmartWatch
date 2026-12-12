@@ -8,6 +8,7 @@
 #include "time_service.h"
 #include "motion_service.h"
 #include "brightness_policy.h"
+#include "ui_display.h"
 
 #ifdef BSP_BLE_SIBLES
 #include "ble_service.h"
@@ -81,8 +82,6 @@ static void app_config_publish(rt_tick_t now);
 // 消费设置编辑事件，并记录配置服务的接纳结果。
 static void app_handle_settings_edit(const app_event_t *event);
 
-//自动亮度
-
 /* policy 和时间基准仅由 app 线程推进。 */
 static brightness_policy_t g_app_brightness_policy;
 static rt_tick_t g_app_brightness_last_tick;
@@ -99,6 +98,79 @@ static brightness_als_state_t app_brightness_als_state(sensor_device_state_t sta
 static brightness_estimate_t app_brightness_als_estimate(sensor_als_estimate_reason_t reason);  //将传感器服务的照度估算原因转换为亮度策略使用的估算分类
 static uint32_t app_brightness_ticks_to_ms(uint64_t ticks); //将 RT-Thread 单调 tick 换算为亮度策略使用的毫秒时间戳
 
+#endif
+
+
+//自动亮度
+#if defined(WATCH_APP_CONFIG_ENABLED) && \
+    defined(BSP_LCD_HAS_CHECKED_PANEL_POWER) && !UI_DISPLAY_PANEL_TEST_ENABLED
+#define APP_POWER_ENABLED 1
+#else
+#define APP_POWER_ENABLED 0
+#endif
+
+#if APP_POWER_ENABLED
+#define APP_POWER_POLL_MS       20U
+#define APP_POWER_SUBMIT_MS    200U
+#define APP_POWER_RESULT_MS   1500U
+#define APP_POWER_PRODUCT_IDLE   1
+
+typedef struct
+{
+    uint32_t press_seq;          /* 每个新按下一次，缓存重复帧不推进。 */
+    rt_tick_t down_tick;         /* KEY1 用消抖事件 tick，触摸用原始读取 tick。 */
+    rt_bool_t held;
+    rt_bool_t swallow;           /* 当前手势是否隔离，持续到这段手势收尾。 */
+} app_power_gesture_t;
+
+typedef struct
+{
+    app_power_gesture_t key1;
+    app_power_gesture_t touch;
+    app_power_input_gate_t gate;
+    rt_bool_t touch_seen;
+    rt_bool_t touch_drain_pending;
+    power_reason_t wake_pending;    /* 暂存首个唤醒，快速按下后松手也能被 app 取到。 */
+    rt_tick_t wake_tick;
+    power_reason_t last_wake;       /* 最近被 App 消费的物理唤醒，仅供诊断。 */
+    rt_tick_t last_wake_tick;
+    rt_bool_t wake_allowed;         /* 由 App 根据当前状态发布。 */
+    rt_bool_t activity_pending;     /* 普通活动尚未被 App 取走。 */
+    rt_tick_t activity_tick;        /* 最近一次普通活动的原始 tick。 */
+
+} app_power_inputs_t;
+
+static app_power_inputs_t g_power_inputs;
+/* 只有 App 线程推进已取件的序号，生产者序号由输入回调维护。 */
+static uint32_t g_power_sampled_key_seq;
+static uint32_t g_power_sampled_touch_seq;
+static power_policy_t g_power_policy;
+static app_power_snapshot_t g_power_published;
+static bool g_power_published_valid;
+static bool g_power_ready;
+static bool g_power_submit_blocked;  // 受理回执登记异常时，停止发新请求。
+static bool g_power_last_manual_busy;
+static rt_err_t g_power_last_submit_rc = -RT_EBUSY;
+
+//公开函数声明
+/* RT_EOK 表示 app 队列已接纳，UI 是否受理需查快照。 */
+rt_err_t app_power_post_manual(power_command_t command);        //向 app 线程投递一条手动面板开关命令
+rt_err_t app_power_get_snapshot(app_power_snapshot_t *out);     //复制 app 最近发布的一份完整电源快照
+rt_bool_t app_power_touch_sample(rt_bool_t pressed, rt_bool_t more, rt_bool_t ui_blocked, rt_tick_t tick);
+app_power_input_gate_t app_power_input_gate_get(void);
+
+//私有函数声明
+static void app_power_init(void);                                   //初始化 app 线程独占的电源策略
+static void app_power_step(rt_tick_t now, power_command_t manual);  //读取本轮配置和 UI 观察，推进电源策略并发布完整快照
+static power_ui_terminal_t app_power_map_terminal(ui_display_outcome_t outcome);  //将 UI 面板请求结果转换为纯策略使用的终态
+static rt_err_t app_power_read_ui(power_policy_input_t *input);     //从 UI 读取当前电源状态，填充策略输入结构体
+static rt_err_t app_power_submit(const power_policy_action_t *action);//向 UI 提交一条策略动作，并立即登记本次提交回执
+
+static rt_bool_t app_power_release_pending_locked(void);
+static void app_power_begin_gesture_locked(app_power_gesture_t *gesture,rt_tick_t tick,
+                                          rt_bool_t swallow, power_reason_t wake_reason);
+static rt_bool_t app_power_key1_sample(const button_event_t *event);
+static rt_bool_t app_power_collect_input(power_policy_input_t *input);
 #endif
 
 /* ------------------------------------------------------------ app ------------------------------------------------------------ */
@@ -463,6 +535,13 @@ static rt_err_t app_button_event_handler(const button_event_t *button_event,void
 
     if(button_event->key==BUTTON_PORT_KEY1)
     {
+
+#if APP_POWER_ENABLED
+        if (!app_power_key1_sample(button_event))
+        {
+            return RT_EOK;  /* 手势已消费，按键驱动无需记为回调失败。 */
+        }
+#endif
         app_event.source=APP_EVENT_SOURCE_KEY1;
         app_event.tick=button_event->tick;
         if(button_event->type==BUTTON_EVENT_SHORT)
@@ -660,6 +739,17 @@ static void app_thread_entry(void *parameter)
     app_brightness_init();
 #endif
 
+#if APP_POWER_ENABLED
+    rt_tick_t power_poll_ticks = rt_tick_from_millisecond(APP_POWER_POLL_MS);
+    if (power_poll_ticks == 0U)
+    {
+        power_poll_ticks = 1U;
+    }
+
+    app_power_init();
+    rt_tick_t last_power_poll_tick = (rt_tick_t)(rt_tick_get() - power_poll_ticks);
+#endif
+
     (void)parameter;
 
     rt_kprintf("[APP][THREAD] started\n");
@@ -670,24 +760,39 @@ static void app_thread_entry(void *parameter)
 
 #ifdef WATCH_APP_CONFIG_ENABLED
         rt_tick_t now = rt_tick_get();
-        rt_tick_t elapsed = (rt_tick_t)(now - last_poll_tick);
 
-        // 无论上次因事件还是超时返回，都先检查配置轮询是否到期。
-        if (elapsed >= poll_ticks)
+        if ((rt_tick_t)(now - last_poll_tick) >= poll_ticks)
         {
             last_poll_tick = now;
             app_config_step(now);
             app_brightness_step();
-
-            // 将本轮协调用掉的时间计入间隔，重新计算队列等待时间。
-            now = rt_tick_get();
-            elapsed = (rt_tick_t)(now - last_poll_tick);
         }
 
-        // 若协调已用完整个周期，先非阻塞取一次消息，再回到循环顶部。
-        wait_ticks = (elapsed < poll_ticks)
-                   ? (rt_int32_t)(poll_ticks - elapsed)
-                   : 0;
+#if APP_POWER_ENABLED
+        now = rt_tick_get();
+        if ((rt_tick_t)(now - last_power_poll_tick) >= power_poll_ticks)
+        {
+            last_power_poll_tick = now;
+            app_power_step(now, POWER_COMMAND_NONE);
+        }
+#endif
+
+        /* 两项工作都推进后，再计算本次队列等待。 */
+        now = rt_tick_get();
+        const rt_tick_t cfg_elapsed = (rt_tick_t)(now - last_poll_tick);
+        wait_ticks = cfg_elapsed < poll_ticks
+                   ? (rt_int32_t)(poll_ticks - cfg_elapsed) : 0;
+
+#if APP_POWER_ENABLED
+        const rt_tick_t power_elapsed = (rt_tick_t)(now - last_power_poll_tick);
+        const rt_int32_t power_wait = power_elapsed < power_poll_ticks
+            ? (rt_int32_t)(power_poll_ticks - power_elapsed) : 0;
+        if (power_wait < wait_ticks)
+        {
+            wait_ticks = power_wait;
+        }
+#endif
+
 #endif
         /* code */
         result = rt_mq_recv(g_event_queue, &event, sizeof(event), wait_ticks);
@@ -714,6 +819,139 @@ static void app_thread_entry(void *parameter)
     }
 
 
+}
+
+/*
+ * 简介：向 app 线程投递一条手动面板开关命令。
+ * 输入：command 为 POWER_COMMAND_OFF 或 POWER_COMMAND_ON。
+ * 返回值：RT_EOK 表示入队成功，参数非法返回 -RT_EINVAL，
+ *         未启用电源协调返回 -RT_ENOSYS，队列错误原样返回。
+ * 说明：调用方通过电源快照确认 UI 受理和执行结果。
+ */
+rt_err_t app_power_post_manual(power_command_t command)
+{
+#if APP_POWER_ENABLED
+    if (command != POWER_COMMAND_OFF && command != POWER_COMMAND_ON)
+    {
+        return -RT_EINVAL;
+    }
+
+    const app_event_t event =
+    {
+        .type = APP_EVENT_POWER_MANUAL,
+        .source = APP_EVENT_SOURCE_SYSTEM,
+        .tick = rt_tick_get(),
+        .value = (rt_uint32_t)command,
+    };
+
+    return app_event_post(&event);
+#else
+    (void)command;
+    return -RT_ENOSYS;
+#endif
+}
+
+/*
+ * 简介：复制 app 最近发布的一份完整电源快照。
+ * 输入：out 为调用者提供的非空输出缓冲。
+ * 返回值：成功返回 RT_EOK，尚未发布返回 -RT_EBUSY，
+ *         参数非法返回 -RT_EINVAL，未启用电源协调返回 -RT_ENOSYS。
+ * 说明：失败时保留 out 原值。临界区内只复制快照。
+ */
+rt_err_t app_power_get_snapshot(app_power_snapshot_t *out)
+{
+    if (out == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+
+#if APP_POWER_ENABLED
+    rt_err_t rc = -RT_EBUSY;
+    const rt_base_t level = rt_hw_interrupt_disable();
+
+    if (g_power_published_valid)
+    {
+        *out = g_power_published;
+        rc = RT_EOK;
+    }
+
+    rt_hw_interrupt_enable(level);
+    return rc;
+#else
+    return -RT_ENOSYS;
+#endif
+}
+
+/*
+ * 记录 UI 线程读取的原始触摸样本，返回该样本是否可交给产品界面。
+ * pressed、more 取自 SDK 原回调，ui_blocked 为 UI 已应用的显示输入门，tick 为取样时刻。
+ * 仅在新的按下边沿登记手势。隔离后的释放需等缓存批次读完，最后一帧也由本层消费。
+ * 共享状态在短临界区内更新，调用方在返回后处理 LVGL 输入。
+ */
+rt_bool_t app_power_touch_sample(rt_bool_t pressed, rt_bool_t more,
+                                rt_bool_t ui_blocked, rt_tick_t tick)
+{
+#if APP_POWER_ENABLED
+    const rt_base_t level = rt_hw_interrupt_disable();
+    app_power_gesture_t *touch = &g_power_inputs.touch;
+    const rt_bool_t blocked = g_power_inputs.gate.blocked || ui_blocked;
+
+    g_power_inputs.touch_seen = RT_TRUE;
+
+    if (pressed && !touch->held)
+    {
+        const rt_bool_t draining = g_power_inputs.touch_drain_pending;
+
+        /* 残留批次中的重新按下仍隔离，且不登记新的唤醒。 */
+        app_power_begin_gesture_locked(touch, tick, blocked || draining,
+                                      draining ? POWER_REASON_NONE
+                                               : POWER_REASON_TOUCH);
+    }
+
+    const rt_bool_t swallow = blocked || touch->swallow ||
+                             g_power_inputs.touch_drain_pending;
+
+    if (pressed)
+    {
+        if (swallow)
+        {
+            touch->swallow = RT_TRUE;
+            g_power_inputs.touch_drain_pending = RT_TRUE;
+        }
+    }
+    else
+    {
+        touch->held = RT_FALSE;
+        touch->swallow = swallow && more;
+        g_power_inputs.touch_drain_pending = swallow && more;
+    }
+
+    rt_hw_interrupt_enable(level);
+    return !swallow;   /* 清掉隔离状态的最后一帧 RELEASE 也被消费。 */
+#else
+    (void)pressed;
+    (void)more;
+    (void)ui_blocked;
+    (void)tick;
+    return RT_TRUE;
+#endif
+}
+
+/*
+ * 按值复制 App 的产品输入门和恢复时间戳，供输入消费者查询。
+ * 启用电源协调时在同一临界区复制全部字段，其他板型返回开放门。
+ */
+app_power_input_gate_t app_power_input_gate_get(void)
+{
+    app_power_input_gate_t gate = {0};
+
+#if APP_POWER_ENABLED
+    const rt_base_t level = rt_hw_interrupt_disable();
+    gate = g_power_inputs.gate;
+    rt_hw_interrupt_enable(level);
+#endif
+
+    return gate;
 }
 
 
@@ -880,6 +1118,22 @@ static void app_handle_event(const app_event_t *event)
             app_handle_settings_edit(event);
             break;
 #endif
+
+#if APP_POWER_ENABLED
+        case APP_EVENT_POWER_MANUAL:
+            if (event->source == APP_EVENT_SOURCE_SYSTEM &&
+                (event->value == POWER_COMMAND_OFF ||
+                 event->value == POWER_COMMAND_ON))
+            {
+                app_power_step(rt_tick_get(), (power_command_t)event->value);
+            }
+            else
+            {
+                rt_kprintf("[APP][POWER] invalid manual event\n");
+            }
+            break;
+#endif
+
         default:
             /* DOWN和UP现阶段可以只记录，不产生业务动作 */
             break;
@@ -2436,6 +2690,497 @@ static void app_brightness_step(void)
 
 #endif
 
+#if APP_POWER_ENABLED
+
+/*
+ * 简介：初始化 app 线程独占的电源策略。
+ * 输入：无，使用本文件定义的提交和结果等待预算。
+ * 返回值：无，初始化结果写入 g_power_ready。
+ * 说明：由 app 线程在首次轮询前调用一次，预算从毫秒换成系统 tick。
+ */
+static void app_power_init(void)
+{
+    const power_policy_limits_t limits =
+    {
+        .submit_budget_ticks = (uint32_t)rt_tick_from_millisecond(APP_POWER_SUBMIT_MS),
+        .result_budget_ticks = (uint32_t)rt_tick_from_millisecond(APP_POWER_RESULT_MS),
+    };
+
+    g_power_ready = power_policy_init(&g_power_policy, &limits);
+    if (!g_power_ready)
+    {
+        rt_kprintf("[APP][POWER] invalid policy limits\n");
+    }
+}
+
+/*
+ * 简介：将 UI 面板请求结果转换为纯策略使用的终态。
+ * 输入：outcome 为 UI 快照中的请求结果。
+ * 返回值：返回对应策略终态，等待中或无结果返回 POWER_UI_NONE。
+ * 说明：UI 终态和资源归还分别处理。
+ */
+static power_ui_terminal_t app_power_map_terminal(ui_display_outcome_t outcome)
+{
+    switch (outcome)
+    {
+    case UI_DISPLAY_RESULT_APPLIED:   return POWER_UI_APPLIED;
+    case UI_DISPLAY_RESULT_NO_CHANGE: return POWER_UI_NO_CHANGE;
+    case UI_DISPLAY_RESULT_FAILED:    return POWER_UI_FAILED;
+    case UI_DISPLAY_RESULT_TIMED_OUT: return POWER_UI_TIMED_OUT;
+    default:                          return POWER_UI_NONE;
+    }
+}
+
+/*
+ * 简介：读取 UI 电源快照并构造策略所需的显示观察。
+ * 输入：input 为本轮已清零并填写时间、配置和手动命令的策略输入。
+ * 返回值：成功返回 RT_EOK，读取失败返回 UI 快照接口的错误。
+ * 说明：仅将匹配原 UI ID 的终态和归还凭据关联到活动代际。
+ */
+static rt_err_t app_power_read_ui(power_policy_input_t *input)
+{
+    ui_runtime_power_view_t view;
+    const rt_err_t rc = ui_runtime_get_power_view(&view);
+
+    if (rc != RT_EOK)
+    {
+        return rc;  // 本轮 display.valid 保持 false，策略仍可推进计时。
+    }
+
+    power_display_observation_t *display = &input->display;
+    const power_policy_record_t *active = &g_power_policy.request.record;
+
+    display->valid = true;
+    display->backend_ready = (view.backend_rc == RT_EOK);
+    display->can_recover_on = view.can_recover_on;
+    display->input_ready = view.input_ready;
+    input->wake_release_pending = view.touch_release_pending;
+
+    // 成功读取快照时，面板实况仍可能未知。启动策略会据此决定是否发 ON。
+    if (view.panel_valid)
+    {
+        if (view.confirmed_power == UI_DISPLAY_POWER_ON)
+        {
+            display->panel = POWER_PANEL_ON;
+        }
+        else if (view.confirmed_power == UI_DISPLAY_POWER_OFF)
+        {
+            display->panel = POWER_PANEL_OFF;
+        }
+    }
+
+    // 先匹配 UI 分配的原 ID，再用 app 保存的代际给这份观察建立关联。
+    if (active->ui_id != 0U && view.result.request_id == active->ui_id)
+    {
+        display->ui_id = active->ui_id;
+        display->generation = active->generation;
+        display->terminal = app_power_map_terminal(view.result.outcome);
+        display->error = view.result.error;
+
+        // 终态可能先到，只有 UI 确认归还的是同一个槽才置位。
+        display->released = (view.released_power_id == active->ui_id);
+    }
+
+    return RT_EOK;
+}
+
+/*
+ * 简介：向 UI 提交一条策略动作，并立即登记本次提交回执。
+ * 输入：action 为本轮策略输出的有效 OFF 或 ON 动作。
+ * 返回值：成功返回 RT_EOK，忙或拒绝返回相应错误，回执异常返回 -RT_EIO。
+ * 说明：ACCEPTED 必须携带非零 UI ID，BUSY 由策略在原期限内处理。
+ */
+static rt_err_t app_power_submit(const power_policy_action_t *action)
+{
+    const ui_display_power_t target = action->command == POWER_COMMAND_OFF ? UI_DISPLAY_POWER_OFF : UI_DISPLAY_POWER_ON;
+    rt_uint32_t ui_id = 0U;
+    rt_err_t rc = ui_display_request_power(target, &ui_id);
+    power_submit_status_t status = POWER_SUBMIT_REJECTED;
+
+    if (rc == RT_EOK && ui_id != 0U)
+    {
+        status = POWER_SUBMIT_ACCEPTED;
+    }
+    else if (rc == -RT_EBUSY)
+    {
+        status = POWER_SUBMIT_BUSY;
+    }
+    else if (rc == RT_EOK)
+    {
+        rc = -RT_EIO;  // UI 成功回执缺少 ID，不能作为已受理登记。
+    }
+
+    const uint32_t accepted_id = status == POWER_SUBMIT_ACCEPTED ? ui_id : 0U;
+    if (!power_policy_note_submit(&g_power_policy, action, (uint32_t)rt_tick_get(), status, accepted_id, rc))
+    {
+        // 正常调用顺序下不会发生。保留现场并阻止新提交，避免重复操作面板。
+        g_power_submit_blocked = true;
+        rt_kprintf("[APP][POWER] receipt mismatch gen=%u id=%u rc=%d\n",
+                   (unsigned int)action->generation,
+                   (unsigned int)ui_id, (int)rc);
+        return -RT_EIO;
+    }
+
+    return rc;
+}
+
+/*
+ * 简介：关闭 App 输入门，隔离关门前尚未结束的手势。
+ * 输入：wake_allowed 为关门后新按下能否登记唤醒。
+ * 返回值：无。按键和触摸的隔离状态保持到真实释放。
+ * 说明：调用者已进入输入状态临界区。已有手势只隔离剩余部分。
+ */
+static void app_power_close_input_locked(rt_bool_t wake_allowed)
+{
+    g_power_inputs.gate.blocked = RT_TRUE;
+    g_power_inputs.wake_allowed = wake_allowed;
+
+    if (g_power_inputs.key1.held)
+    {
+        g_power_inputs.key1.swallow = RT_TRUE;
+    }
+
+    if (g_power_inputs.touch.held)
+    {
+        g_power_inputs.touch.swallow = RT_TRUE;
+        g_power_inputs.touch_drain_pending = RT_TRUE;
+    }
+}
+
+/*
+ * 简介：在提交 OFF 前立门，并复查本轮取件之后到达的输入。
+ * 输入：action 为当前未被 UI 受理的 OFF 意图。
+ * 返回值：允许提交返回 RT_TRUE，遇到新输入需暂缓时返回 RT_FALSE。
+ * 说明：关门和复查在同一短临界区完成。暂缓保留输入事实和原代际。
+ */
+static rt_bool_t app_power_prepare_off(const power_policy_action_t *action)
+{
+    const rt_base_t level = rt_hw_interrupt_disable();
+
+    app_power_close_input_locked(RT_TRUE);
+
+    const rt_bool_t new_press =
+        g_power_sampled_key_seq != g_power_inputs.key1.press_seq ||
+        g_power_sampled_touch_seq != g_power_inputs.touch.press_seq;
+    const rt_bool_t defer =
+        g_power_inputs.wake_pending != POWER_REASON_NONE ||
+        (action->reason == POWER_REASON_IDLE &&
+         (new_press || g_power_inputs.activity_pending ||
+          g_power_inputs.key1.held || g_power_inputs.touch.held));
+
+    rt_hw_interrupt_enable(level);
+    return !defer;
+}
+
+/*
+ * 简介：按当前策略状态同步 App 的关门和唤醒资格。
+ * 输入：无。由 App 线程读取自己拥有的策略及提交状态。
+ * 返回值：无。ACTIVE 开门由策略推进函数在复查释放后处理。
+ * 说明：ON 受理前即隔离输入；WAKING 中的新操作并入当前恢复。
+ *       初始 STARTING 等待基线时沿用初始门状态。
+ */
+static void app_power_sync_closed_gate(void)
+{
+    const power_state_t state = g_power_policy.state;
+
+    if (!g_power_submit_blocked &&
+        (state == POWER_STATE_STARTING || state == POWER_STATE_ACTIVE))
+    {
+        return;
+    }
+
+    const rt_bool_t wake_allowed = !g_power_submit_blocked &&
+        (state == POWER_STATE_CLOSING || state == POWER_STATE_SCREEN_OFF ||
+         (state == POWER_STATE_DEGRADED &&
+          g_power_policy.request.action.command == POWER_COMMAND_OFF &&
+          g_power_policy.request.record.ui_id != 0U));
+
+    const rt_base_t level = rt_hw_interrupt_disable();
+    app_power_close_input_locked(wake_allowed);
+    rt_hw_interrupt_enable(level);
+}
+
+/*
+ * 简介：推进纯策略，并在恢复交互前复查最新的真实释放。
+ * 输入：input 为本轮已取的显示和输入事实，output 接收动作及忙状态。
+ * 返回值：本轮策略推进成功返回 true，策略拒绝输入时返回 false。
+ * 说明：仅由 App 线程调用。开门与写入恢复 tick 同时发生；
+ *       若取件后出现仍被隔离的新手势，以原策略重算一次，保留原事务。
+ */
+static bool app_power_advance_policy(power_policy_input_t *input,
+                                     power_policy_output_t *output)
+{
+    power_policy_t candidate = g_power_policy;
+    if (!power_policy_step(&candidate, input, output))
+    {
+        return false;
+    }
+
+    if (candidate.state == POWER_STATE_ACTIVE &&
+        g_power_policy.state != POWER_STATE_ACTIVE)
+    {
+        const rt_base_t level = rt_hw_interrupt_disable();
+        const rt_bool_t release_pending = app_power_release_pending_locked();
+
+        if (!release_pending)
+        {
+            g_power_inputs.wake_allowed = RT_FALSE;
+            if (g_power_inputs.gate.blocked)
+            {
+                g_power_inputs.gate.reopen_tick = rt_tick_get();
+                g_power_inputs.gate.reopen_tick_valid = RT_TRUE;
+                g_power_inputs.gate.blocked = RT_FALSE;
+            }
+        }
+        rt_hw_interrupt_enable(level);
+
+        if (release_pending)
+        {
+            /* 保留当前 UI 终态和归还凭据，仍需等待新手势收尾。 */
+            input->wake_release_pending = true;
+            candidate = g_power_policy;
+            if (!power_policy_step(&candidate, input, output))
+            {
+                return false;
+            }
+        }
+    }
+
+    g_power_policy = candidate;
+    return true;
+}
+
+/*
+ * 简介：读取本轮配置和 UI 观察，推进电源策略并发布完整快照。
+ * 输入：now 为本轮单调 tick，manual 为 ON、OFF 或 POWER_COMMAND_NONE。
+ * 返回值：无。当前事务、最近终态及错误通过电源快照发布。
+ * 说明：仅由 app 线程调用。每轮最多尝试一次 UI 提交，并立即登记回执。
+ *       UI 快照暂不可读时仍推进策略计时，已受理的原 ID 由策略保留。
+ */
+static void app_power_step(rt_tick_t now, power_command_t manual)
+{
+    if (!g_power_ready)
+    {
+        return;
+    }
+
+    /* 直接读取 app 已采用的 RAM 目标，保存进度由配置 worker 独立推进。 */
+    const app_config_snapshot_t *cfg = &g_app_cfg.view;
+    power_policy_input_t input =
+    {
+        .now = (uint32_t)now,
+        .config_ready = g_app_cfg.goal_valid,
+        .manual = manual,
+    };
+
+    const uint32_t seconds = input.config_ready
+                           ? cfg->target.screen_off_timeout_s : 0U;
+    const uint64_t timeout_ticks = (uint64_t)seconds * RT_TICK_PER_SECOND;
+
+    /* UI 先提供原 ID、归还及显示层输入门，随后并入物理手势事实。 */
+    const rt_err_t ui_rc = app_power_read_ui(&input);
+    const rt_bool_t wake_paths_ready = app_power_collect_input(&input);
+
+    /* 两条唤醒链具备取样条件后才应用空闲配置。宽类型换算用于半周期检查。 */
+    if (APP_POWER_PRODUCT_IDLE && input.config_ready && wake_paths_ready &&
+        seconds >= CONFIG_SCREEN_OFF_MIN_S &&
+        seconds <= CONFIG_SCREEN_OFF_MAX_S &&
+        timeout_ticks < UINT64_C(0x80000000))
+    {
+        input.idle_timeout_ticks = (uint32_t)timeout_ticks;
+    }
+
+    power_policy_output_t output = {0};
+    /* 回执身份异常后保留诊断现场，阻止再次提交同一动作。 */
+    if (!g_power_submit_blocked && app_power_advance_policy(&input, &output))
+    {
+        if (manual != POWER_COMMAND_NONE)
+        {
+            /* 周期轮询保留最近一次手动命令的冲突结果。 */
+            g_power_last_manual_busy = output.manual_busy;
+        }
+
+        if (output.action.command == POWER_COMMAND_OFF)
+        {
+            if (app_power_prepare_off(&output.action))
+            {
+                g_power_last_submit_rc = app_power_submit(&output.action);
+            }
+            /* 暂缓不产生提交回执。下一轮先由策略处理保留的活动或唤醒。 */
+        }
+        else if (output.action.command == POWER_COMMAND_ON)
+        {
+            app_power_sync_closed_gate();
+            g_power_last_submit_rc = app_power_submit(&output.action);
+        }
+    }
+
+    /* 提交拒绝可能当轮进入 DEGRADED。按最终策略状态发布唤醒资格。 */
+    app_power_sync_closed_gate();
+
+    /* 提交回执登记后再复制策略状态，首份在途快照即可带上新 UI ID。 */
+    const app_power_snapshot_t next = {
+        .state = g_power_submit_blocked ? POWER_STATE_DEGRADED
+                                       : g_power_policy.state,
+        .active = g_power_policy.request.record,
+        .last = g_power_policy.last,
+        .configured_timeout_s = seconds,
+        .effective_idle_ticks = input.idle_timeout_ticks,
+        .idle_enabled = (input.idle_timeout_ticks != 0U),
+        .input_ready = input.display.input_ready,
+        .release_pending = input.wake_release_pending,
+        .manual_busy = g_power_last_manual_busy,
+        .ui_snapshot_rc = ui_rc,
+        .last_submit_rc = g_power_last_submit_rc,
+        .published_tick = rt_tick_get(),
+    };
+
+    /* 输入读取、策略计算和提交都在临界区外。这里仅发布完整副本。 */
+    const rt_base_t level = rt_hw_interrupt_disable();
+    g_power_published = next;
+    g_power_published_valid = true;
+    rt_hw_interrupt_enable(level);
+}
+
+
+/*
+ * 检查当前是否仍有被隔离的 KEY1、触摸按压或待读完的触摸缓存。
+ * 调用者须持有输入状态临界区。此检查仅描述 App 采集的物理输入。
+ */
+static rt_bool_t app_power_release_pending_locked(void)
+{
+    return (g_power_inputs.key1.held && g_power_inputs.key1.swallow) ||
+           (g_power_inputs.touch.held && g_power_inputs.touch.swallow) ||
+           g_power_inputs.touch_drain_pending;
+}
+
+/*
+ * 在一个新的按下边沿登记手势，并锁存本段手势的交付决定。
+ * 普通手势更新待消费的活动时间；隔离手势在允许唤醒时仅登记首个唤醒源。
+ * 调用者须持有输入状态临界区，并保证本次为新按下边沿。
+ */
+static void app_power_begin_gesture_locked(app_power_gesture_t *gesture,rt_tick_t tick,
+                                          rt_bool_t swallow, power_reason_t wake_reason)
+{
+    ++gesture->press_seq;
+    gesture->down_tick = tick;
+    gesture->held = RT_TRUE;
+    gesture->swallow = swallow;
+
+    if (!swallow)
+    {
+        /* 消抖事件可能晚于触摸回调送达。按原始 tick 保留最新普通活动。 */
+        if (!g_power_inputs.activity_pending ||
+            (uint32_t)(tick - g_power_inputs.activity_tick) < UINT32_C(0x80000000))
+        {
+            g_power_inputs.activity_tick = gesture->down_tick;
+        }
+        g_power_inputs.activity_pending = RT_TRUE;
+    }
+    else if (wake_reason != POWER_REASON_NONE &&
+             g_power_inputs.wake_allowed &&
+             g_power_inputs.wake_pending == POWER_REASON_NONE)
+    {
+        /* 两路近同时按下，只保留先登记的一路。各自仍需释放。 */
+        g_power_inputs.wake_pending = wake_reason;
+        g_power_inputs.wake_tick = gesture->down_tick;
+    }
+}
+
+/*
+ * 处理消抖后的 KEY1 事件，返回外层回调是否应继续投递产品按键事件。
+ * DOWN 锁存手势归属，SHORT/LONG 沿用该归属，UP 先判定交付再结束手势。
+ * 外层在返回后投递队列；吞掉的事件已消费，按键回调返回 RT_EOK。
+ */
+static rt_bool_t app_power_key1_sample(const button_event_t *event)
+{
+    const rt_base_t level = rt_hw_interrupt_disable();
+    app_power_gesture_t *key = &g_power_inputs.key1;
+    const rt_bool_t blocked = g_power_inputs.gate.blocked;
+    rt_bool_t deliver = RT_FALSE;
+
+    switch (event->type)
+    {
+        case BUTTON_EVENT_DOWN:
+            if (!key->held)
+            {
+                app_power_begin_gesture_locked(key, event->tick, blocked,
+                                               POWER_REASON_KEY);
+                deliver = !key->swallow;
+            }
+            break;
+
+        case BUTTON_EVENT_SHORT:
+        case BUTTON_EVENT_LONG:
+            deliver = key->held && !key->swallow && !blocked;
+            break;
+
+        case BUTTON_EVENT_UP:
+            /* 先按原手势判定本次 UP，再清除物理按住和隔离状态。 */
+            deliver = key->held && !key->swallow && !blocked;
+            key->held = RT_FALSE;
+            key->swallow = RT_FALSE;
+            break;
+
+        default:
+            break;
+    }
+
+    rt_hw_interrupt_enable(level);
+    return deliver;
+}
+
+/*
+ * 简介：在一个短临界区取出本轮策略所需的物理输入事实。
+ * 输入：input 已由 UI 快照填入显示观察和 UI 侧待释放状态。
+ * 返回值：KEY1 已初始化且触摸包装已收到原始样本时返回 RT_TRUE。
+ * 说明：活动和唤醒只消费一次；按住及触摸读尾由生产者维护。
+ */
+static rt_bool_t app_power_collect_input(power_policy_input_t *input)
+{
+    const rt_base_t level = rt_hw_interrupt_disable();
+    const rt_tick_t now = rt_tick_get();
+    const rt_bool_t new_press =
+        g_power_sampled_key_seq != g_power_inputs.key1.press_seq ||
+        g_power_sampled_touch_seq != g_power_inputs.touch.press_seq;
+
+    g_power_sampled_key_seq = g_power_inputs.key1.press_seq;
+    g_power_sampled_touch_seq = g_power_inputs.touch.press_seq;
+
+    /* 与输入事实同时取 now，兼容 tick 回绕及刚到达的活动。 */
+    input->now = (uint32_t)now;
+    input->activity_edge = new_press && g_power_inputs.activity_pending;
+    input->activity_tick = (uint32_t)g_power_inputs.activity_tick;
+    input->input_held = g_power_inputs.key1.held || g_power_inputs.touch.held;
+    input->wake_edge = g_power_inputs.wake_pending;
+    input->wake_release_pending = input->wake_release_pending ||
+                                  app_power_release_pending_locked();
+
+    if (input->wake_edge != POWER_REASON_NONE)
+    {
+        g_power_inputs.last_wake = input->wake_edge;
+        g_power_inputs.last_wake_tick = g_power_inputs.wake_tick;
+    }
+
+    g_power_inputs.activity_pending = RT_FALSE;
+    g_power_inputs.wake_pending = POWER_REASON_NONE;
+
+    /* 旧动作过滤沿用 UI 侧的半周期比较窗口。 */
+    if (g_power_inputs.gate.reopen_tick_valid &&
+        (rt_tick_t)(now - g_power_inputs.gate.reopen_tick) >= RT_TICK_MAX / 2U)
+    {
+        g_power_inputs.gate.reopen_tick_valid = RT_FALSE;
+    }
+
+    const rt_bool_t wake_paths_ready =
+        g_button_available && g_power_inputs.touch_seen;
+    rt_hw_interrupt_enable(level);
+
+    return wake_paths_ready;
+}
+
+#endif
+
 
 #ifdef RT_USING_FINSH
 
@@ -2487,6 +3232,94 @@ static int brightness_diag(void)
 MSH_CMD_EXPORT(brightness_diag, show latest brightness policy snapshot);
 
 #endif /* WATCH_APP_CONFIG_ENABLED */
+
+#if APP_POWER_ENABLED
+static void power_diag_print_record(const char *tag,
+                                    const power_policy_record_t *record)
+{
+    /* 首次协调判定与 UI 实际终态分别保留。 */
+    rt_kprintf("[POWER][%s] gen=%u id=%u verdict=%u term=%u released=%u err=%d\n",
+               tag,
+               (unsigned int)record->generation,
+               (unsigned int)record->ui_id,
+               (unsigned int)record->verdict,
+               (unsigned int)record->ui_terminal,
+               (unsigned int)record->resources_released,
+               (int)record->error);
+}
+
+/*
+ * 简介：输出 App 输入门、两路手势和最近一次已消费的物理唤醒。
+ * 输入：无。直接复制输入回调维护的共享字段。
+ * 返回值：无。
+ * 说明：临界区只复制数据，串口输出在锁外；唤醒源为 NONE 时 tick 无效。
+ */
+static void power_diag_print_input(void)
+{
+    const rt_base_t level = rt_hw_interrupt_disable();
+    const app_power_inputs_t inputs = g_power_inputs;
+    const rt_bool_t key_ready = g_button_available;
+    rt_hw_interrupt_enable(level);
+
+    rt_kprintf("[POWER][INPUT] gate=%u kseq=%u kh=%u ks=%u tseq=%u th=%u ts=%u drain=%u\n",
+               (unsigned int)inputs.gate.blocked,
+               (unsigned int)inputs.key1.press_seq,
+               (unsigned int)inputs.key1.held,
+               (unsigned int)inputs.key1.swallow,
+               (unsigned int)inputs.touch.press_seq,
+               (unsigned int)inputs.touch.held,
+               (unsigned int)inputs.touch.swallow,
+               (unsigned int)inputs.touch_drain_pending);
+    rt_kprintf("[POWER][WAKE] key=%u touch=%u allow=%u src=%u tick=%u reopen_valid=%u reopen=%u\n",
+               (unsigned int)key_ready,
+               (unsigned int)inputs.touch_seen,
+               (unsigned int)inputs.wake_allowed,
+               (unsigned int)inputs.last_wake,
+               (unsigned int)inputs.last_wake_tick,
+               (unsigned int)inputs.gate.reopen_tick_valid,
+               (unsigned int)inputs.gate.reopen_tick);
+}
+
+static int power_diag(int argc, char **argv)
+{
+    app_power_snapshot_t snapshot;
+
+    if (argc != 2 || argv == RT_NULL || argv[1] == RT_NULL ||
+        strcmp(argv[1], "status") != 0)
+    {
+        rt_kprintf("usage: power_diag status\n");
+        return -RT_EINVAL;
+    }
+
+    const rt_err_t rc = app_power_get_snapshot(&snapshot);
+    if (rc != RT_EOK)
+    {
+        rt_kprintf("[POWER][SNAPSHOT] rc=%d\n", (int)rc);
+        return (int)rc;
+    }
+
+    rt_kprintf("[POWER][STATE] state=%u tick=%u input_ready=%u release_pending=%u\n",
+               (unsigned int)snapshot.state,
+               (unsigned int)snapshot.published_tick,
+               (unsigned int)snapshot.input_ready,
+               (unsigned int)snapshot.release_pending);
+    rt_kprintf("[POWER][IDLE] configured_s=%u effective_ticks=%u enabled=%u\n",
+               (unsigned int)snapshot.configured_timeout_s,
+               (unsigned int)snapshot.effective_idle_ticks,
+               (unsigned int)snapshot.idle_enabled);
+    rt_kprintf("[POWER][RC] ui=%d submit=%d manual_busy=%u\n",
+               (int)snapshot.ui_snapshot_rc,
+               (int)snapshot.last_submit_rc,
+               (unsigned int)snapshot.manual_busy);
+
+    power_diag_print_record("ACTIVE", &snapshot.active);
+    power_diag_print_record("LAST", &snapshot.last);
+    power_diag_print_input();
+    return RT_EOK;
+}
+
+MSH_CMD_EXPORT(power_diag, show application power coordinator status);
+#endif /* APP_POWER_ENABLED */
 
 
 MSH_CMD_EXPORT(app_stats,

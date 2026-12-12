@@ -579,11 +579,9 @@ static void ui_display_publish(void)
 #else
     rt_enter_critical();
 #endif
-    g_ui_display.published = g_ui_display.work;
-    g_ui_display.published_valid = RT_TRUE;
 
 #ifdef BSP_LCD_HAS_CHECKED_PANEL_POWER
-    /* 同时发布终态和归还请求槽，避免读者看到半更新状态。 */
+    /* 资源清理完成，且终态确实属于正在归还的请求槽。 */
     if (g_ui_display.panel.phase == UI_PANEL_PHASE_IDLE &&
         g_ui_display.panel.request_id == 0U &&
         g_ui_display.panel_request.id != 0U &&
@@ -591,12 +589,17 @@ static void ui_display_publish(void)
         g_ui_display.panel_request.id ==
             g_ui_display.work.last_result.request_id)
     {
+        g_ui_display.work.released_power_id = g_ui_display.panel_request.id;
         g_ui_display.panel_request.id = 0U;
 #if UI_DISPLAY_PANEL_TEST_ENABLED
         g_ui_display.panel_request.test_mode = LCD_PANEL_TEST_NONE;
 #endif
     }
 #endif
+
+    /* 与上面的槽归还处于同一临界区，读者一次取得两项事实。 */
+    g_ui_display.published = g_ui_display.work;
+    g_ui_display.published_valid = RT_TRUE;
 
 #if UI_DISPLAY_PANEL_TEST_ENABLED
     rt_hw_interrupt_enable(level);

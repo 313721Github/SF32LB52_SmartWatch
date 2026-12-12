@@ -101,6 +101,7 @@ typedef struct
     rt_uint8_t brightness_stage;           /* SDK 事务阶段，用于诊断。 */
 
     ui_display_result_t last_result; // 最近一条显示请求的处理结果，可能仍在等待
+    rt_uint32_t released_power_id;  /* 最近一次实际归还的面板请求槽 ID，0 表示尚无。 */
     rt_err_t first_error;            // 显示操作记录的首个错误，独立于策略读取错误
 
     rt_uint8_t panel_phase;              /* 当前息屏或恢复阶段。 */

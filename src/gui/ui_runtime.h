@@ -2,6 +2,8 @@
 #define UI_RUNTIME_H
 #include "rtthread.h"
 #include "ui_event.h"
+#include <stdbool.h>
+#include "ui_display.h"
 //ui运行状态
 typedef enum
 {
@@ -102,6 +104,19 @@ typedef struct
 
 } ui_runtime_stats_t;
 
+/* 由 UI 线程在同步门控并运行 LVGL 后发布，供 app 按值读取。 */
+typedef struct
+{
+    ui_display_result_t result;
+    rt_uint32_t released_power_id;
+    ui_display_power_t confirmed_power;
+    rt_err_t backend_rc;
+    bool panel_valid;               /* 面板读回可信。 */
+    bool can_recover_on;            /* 当前具备尝试 ON 的条件。 */
+    bool input_ready;               /* 刷新门和输入门已实际同步开放。 */
+    bool touch_release_pending;     /* 尚待真实释放并读完本批触摸样本。 */
+} ui_runtime_power_view_t;
+
 //UI线程把READY或FAILED异步通知给app_main
 typedef rt_err_t (*ui_runtime_event_handler_t)(
     ui_runtime_event_t evnt,
@@ -115,5 +130,6 @@ rt_err_t ui_runtime_register_handler(ui_runtime_event_handler_t handler,void *us
 ui_runtime_state_t ui_runtime_get_state(void);                                                      //查询ui模块状态
 rt_err_t ui_runtime_get_stats(ui_runtime_stats_t *stats);                                           //获取ui模块信息
 rt_err_t ui_event_post(const ui_event_t *event);                                                    //ui事件投递入口
+rt_err_t ui_runtime_get_power_view(ui_runtime_power_view_t *out);
 
 #endif

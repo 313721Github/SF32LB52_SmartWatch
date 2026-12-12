@@ -1,3 +1,4 @@
+#include "app_main.h"
 #include "ui_runtime.h"
 #include "ui_page.h"
 #include "rthw.h"
@@ -59,10 +60,13 @@ static struct
     void (*original_read)(lv_indev_drv_t *drv, lv_indev_data_t *data);
     rt_bool_t applied_blocked;
     rt_bool_t wait_for_release;
+    rt_bool_t capture_isolated;  /* 当前隔离期间已撤销旧的页面触摸捕获。 */
     rt_bool_t reopen_tick_valid;
     rt_tick_t reopen_tick;
 } g_ui_input_gate;
 
+static ui_runtime_power_view_t g_ui_power_view;
+static bool g_ui_power_view_valid;
 
 //ui运行时上下文
 typedef struct
@@ -105,6 +109,7 @@ static void ui_thread_entry(void *parameter);                                   
 static void ui_runtime_touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data);                   //控制原始触摸样本能不能形成 LVGL 手势
 static rt_err_t ui_runtime_install_touch_read_gate(void);                                           //安装触摸读回调包装
 static void ui_runtime_sync_input_gate(void);                                                       //把显示状态机的门状态应用到 UI
+static void ui_runtime_publish_power_view(void);
 static void ui_runtime_record_error(ui_failure_stage_t stage,rt_err_t error);                       //记录第一处错误
 static void ui_runtime_set_state(ui_runtime_state_t state);                                         //设置运行状态
 static rt_err_t ui_runtime_notify(ui_runtime_event_t event,ui_failure_stage_t stage,rt_err_t error);//生命周期通知
@@ -402,6 +407,31 @@ rt_err_t ui_runtime_get_stats(ui_runtime_stats_t *stats)
     return RT_EOK;
 }
 
+/*
+ * 简介：按值读取 UI 最近一次发布的电源观察，供 app 推进息屏或恢复事务。
+ * 输入：out 指向调用者持有的快照。
+ * 返回值：复制成功返回 RT_EOK，空指针返回 -RT_EINVAL，
+ *         暂无有效快照返回 -RT_EBUSY。失败时保留 out 原有内容。
+ * 说明：在短临界区内复制整份快照，归还 ID、面板和输入事实来自同一轮发布。
+ */
+rt_err_t ui_runtime_get_power_view(ui_runtime_power_view_t *out)
+{
+    rt_err_t rc = -RT_EBUSY;
+
+    if (out == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+
+    const rt_base_t level = rt_hw_interrupt_disable();
+    if (g_ui_power_view_valid)
+    {
+        *out = g_ui_power_view;
+        rc = RT_EOK;
+    }
+    rt_hw_interrupt_enable(level);
+    return rc;
+}
 //---------------------------------------------------------------私有函数---------------------------------------------------------------
 /*
  * 简介：执行通过渲染门的 LVGL 刷新，并通知恢复事务。
@@ -524,23 +554,30 @@ static void ui_runtime_touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
     /* 持续调用 SDK 原回调消费触摸缓冲，保留原有的 continue_reading。 */
     g_ui_input_gate.original_read(drv, data);
 
-    if (g_ui_input_gate.applied_blocked)
+    const rt_tick_t sample_tick = rt_tick_get();
+    const rt_bool_t pressed = (data->state == LV_INDEV_STATE_PRESSED);
+    const rt_bool_t more = data->continue_reading;
+    const rt_bool_t local_blocked = g_ui_input_gate.applied_blocked ||
+                                    g_ui_input_gate.wait_for_release;
+    const rt_bool_t allow = app_power_touch_sample(pressed, more, local_blocked,
+                                                   sample_tick);
+    const rt_bool_t isolated = local_blocked || !allow;
+
+    if (isolated && !g_ui_input_gate.capture_isolated)
     {
-        /* 关门期间只向 LVGL 报告释放，按下和移动都不形成页面手势。 */
-        data->state = LV_INDEV_STATE_RELEASED;
-        return;
+        /* LVGL 在处理本次样本前应用 reset，旧按压不会变成一次点击。 */
+        ui_page_reset_product_touch();
+    }
+    g_ui_input_gate.capture_isolated = isolated;
+
+    if (g_ui_input_gate.wait_for_release && !pressed && !more)
+    {
+        /* 用原始释放清理 UI 等待，即使 App 仍关门，本帧也保持隔离。 */
+        g_ui_input_gate.wait_for_release = RT_FALSE;
     }
 
-    if (g_ui_input_gate.wait_for_release)
+    if (isolated)
     {
-        /* 先看原始触摸状态，再把本次样本作为释放交给 LVGL。 */
-        if (data->state == LV_INDEV_STATE_RELEASED &&
-            !data->continue_reading)
-        {
-            /* 真实释放且本批已读完，下一次读取可交付新手势。 */
-            g_ui_input_gate.wait_for_release = RT_FALSE;
-        }
-
         data->state = LV_INDEV_STATE_RELEASED;
     }
 }
@@ -610,7 +647,7 @@ static rt_err_t ui_runtime_install_touch_read_gate(void)
  * 简介：将显示状态机的输入门同步到 UI 运行时。
  * 输入：无。从显示模块读取目标门状态，并读取当前单调 tick。
  * 返回值：无。门状态切换时更新触摸捕获和旧输入时间边界。
- * 说明：由 UI 线程在每轮 LVGL handler 前调用，避免在触摸回调中重置输入。
+ * 说明：由 UI 线程在每轮 LVGL handler 前调用，独立维护 LCD 输入门。
  */
 static void ui_runtime_sync_input_gate(void)
 {
@@ -629,9 +666,16 @@ static void ui_runtime_sync_input_gate(void)
         return;
     }
 
-    /* 只在关门或开门的边沿清理旧捕获，保持正常触摸序列完整。 */
     g_ui_input_gate.applied_blocked = blocked;
-    ui_page_reset_product_touch();
+    if (!blocked || !g_ui_input_gate.capture_isolated)
+    {
+        /* App 已触发隔离时，LCD 随后关门无需再清一次捕获。 */
+        ui_page_reset_product_touch();
+    }
+    if (blocked)
+    {
+        g_ui_input_gate.capture_isolated = RT_TRUE;
+    }
 
     if (!blocked)
     {
@@ -641,6 +685,60 @@ static void ui_runtime_sync_input_gate(void)
         g_ui_input_gate.reopen_tick = now;
         g_ui_input_gate.reopen_tick_valid = RT_TRUE;
     }
+}
+
+/*
+ * 简介：合并面板请求结果、归还 ID、可信读回和运行时的两道门状态。
+ * 调用时机：仅由 UI 线程在首次 READY 通知前和每轮 LVGL 处理后调用。
+ * 说明：门已就绪和触摸待释放分别发布，供 app 区分显示恢复与手势消化。
+ *       先在临界区外构造副本，再连同有效标记一次发布。
+ *       显示快照读取失败时标记本轮无效，避免继续使用旧观察。
+ */
+static void ui_runtime_publish_power_view(void)
+{
+    ui_display_snapshot_t display;
+    ui_runtime_power_view_t next = {0};
+    const rt_err_t rc = ui_display_get_snapshot(&display);
+
+    if (rc == RT_EOK)
+    {
+        next.result = display.last_result;
+        next.released_power_id = display.released_power_id;
+        next.backend_rc = display.power_backend_rc;
+
+        next.panel_valid = display.panel_readback_valid &&
+                           !display.panel_bus_fault;
+        next.confirmed_power = next.panel_valid
+                               ? display.confirmed_power
+                               : UI_DISPLAY_POWER_UNKNOWN;
+
+        /* 这是尝试恢复的条件。UI 仍会按实时状态和请求槽做最终准入。 */
+        next.can_recover_on = next.backend_rc == RT_EOK &&
+                              display.panel_cleanup_rc == RT_EOK &&
+                              !display.panel_bus_fault &&
+                              !display.brightness_bus_fault;
+
+        /* 显示门目标和实际应用状态都须开放，且两道门已成功安装。 */
+        next.input_ready = display.refresh_gate_rc == RT_EOK &&
+                           display.touch_gate_rc == RT_EOK &&
+                           g_lcd_refresh_gate.timer != RT_NULL &&
+                           g_ui_input_gate.driver != RT_NULL &&
+                           !display.render_blocked &&
+                           !display.input_blocked &&
+                           !g_lcd_refresh_gate.invalidation_held &&
+                           !g_ui_input_gate.applied_blocked;
+
+        /* 门已开时，触摸包装仍可能在消费同一笔手势的残留。 */
+        next.touch_release_pending = g_ui_input_gate.wait_for_release;
+    }
+
+    const rt_base_t level = rt_hw_interrupt_disable();
+    if (rc == RT_EOK)
+    {
+        g_ui_power_view = next;
+    }
+    g_ui_power_view_valid = (rc == RT_EOK);
+    rt_hw_interrupt_enable(level);
 }
 
 /*简介：ui线程入口
@@ -812,6 +910,8 @@ static void ui_thread_entry(void *parameter)
 
     rt_kprintf("[UI][INIT][READY] runtime initialized\n");
 
+    ui_runtime_publish_power_view();
+
     ui_runtime_notify(
         UI_RUNTIME_EVENT_READY,
         UI_FAILURE_NONE,
@@ -832,6 +932,7 @@ static void ui_thread_entry(void *parameter)
         * 保证LVGL刷新、定时器和输入设备处理不会停止。
         */
         handler_return_ms=lv_task_handler();
+        ui_runtime_publish_power_view();
 
         /*
         * 2. 将LVGL建议的等待时间限制在1～20 ms，
@@ -983,23 +1084,29 @@ static rt_bool_t ui_runtime_should_suppress_input(const ui_event_t *event)
 
         default:
             return RT_FALSE;
-        }
+    }
 
-        /* 关闭期间直接拦截上述动作，开门后才检查入队时间。 */
-        if (ui_display_input_blocked())
-        {
-            return RT_TRUE;
-        }
+    /* 任一门关闭都拦截上述动作。业务事件已从上面的分支返回。 */
+    const app_power_input_gate_t app_gate = app_power_input_gate_get();
+    if (ui_display_input_blocked() || app_gate.blocked)
+    {
+        return RT_TRUE;
+    }
 
     /* KEY1 可能先在 app 队列中等待一轮，按事件产生时间判定。 */
     const rt_tick_t input_tick = (event->source == UI_EVENT_SOURCE_KEY)
                                ? event->key_event_tick
                                : event->tick;
 
+    /* 两个恢复时刻独立检查。OFF 提交前撤销时，可能只更新 App 的时刻。 */
     /* 无符号差值兼容回绕。同一 tick 按旧输入处理。 */
-    return g_ui_input_gate.reopen_tick_valid &&
-           (rt_tick_t)(g_ui_input_gate.reopen_tick - input_tick)
-               < RT_TICK_MAX / 2U;
+    const rt_bool_t old_for_ui = g_ui_input_gate.reopen_tick_valid &&
+                                 (rt_tick_t)(g_ui_input_gate.reopen_tick - input_tick)
+                                     < RT_TICK_MAX / 2U;
+    const rt_bool_t old_for_app = app_gate.reopen_tick_valid &&
+                                  (rt_tick_t)(app_gate.reopen_tick - input_tick)
+                                      < RT_TICK_MAX / 2U;
+    return old_for_ui || old_for_app;
 }
 
 /* 简介：处理一条已经从ui_evt成功取出的UI事件
@@ -2673,10 +2780,11 @@ static int ui_display_diag_test_status(void)
 #endif
 
 /*
- * 简介：打印显示控制快照，或向 UI 线程提交面板开关请求。
- * 输入：argc 和 argv 为 Shell 参数，子命令为 status、off 或 on。
- * 返回值：成功 RT_EOK，失败返回参数错误或实际接口错误码。
- * 说明：off/on 只返回受理 ID，状态及终态由 status 查询，输出在临界区外。
+ * 简介：查询显示控制快照，或提交面板开关请求。
+ * 说明：普通固件的 off/on 通过 App 入队，post_rc=0 表示入队成功。
+ *       App 的代际、UI 请求 ID 和终态通过 power_diag status 查询。
+ *       面板实况通过 ui_display_diag status 查询。
+ *       任务11专项固件的 off/on 直接返回 UI 受理 ID。
  */
 static int ui_display_diag(int argc, char **argv)
 {
@@ -2711,7 +2819,6 @@ static int ui_display_diag(int argc, char **argv)
     if (strcmp(argv[1], "status") != 0)
     {
         ui_display_power_t power;
-        rt_uint32_t request_id = 0U;
 
         if (strcmp(argv[1], "off") == 0)
         {
@@ -2727,10 +2834,21 @@ static int ui_display_diag(int argc, char **argv)
             return -RT_EINVAL;
         }
 
-        /* Shell 只提交值请求，驱动调用和门控切换由 UI 线程推进。 */
+#if UI_DISPLAY_PANEL_TEST_ENABLED
+        /* 任务11专项固件沿用直接取得 UI ID 的诊断入口。 */
+        rt_uint32_t request_id = 0U;
         rc = ui_display_request_power(power, &request_id);
         rt_kprintf("[UI][DISPLAY][REQUEST] power=%d id=%u rc=%d\n",
                    (int)power, (unsigned int)request_id, (int)rc);
+#else
+        /* 普通固件通过 App 队列提交，App 统一登记代际和 UI ID。 */
+        const power_command_t command = (power == UI_DISPLAY_POWER_OFF)
+                                      ? POWER_COMMAND_OFF
+                                      : POWER_COMMAND_ON;
+        rc = app_power_post_manual(command);
+        rt_kprintf("[UI][DISPLAY][POST] command=%d post_rc=%d\n",
+                   (int)command, (int)rc);
+#endif
         return (int)rc;
     }
 
