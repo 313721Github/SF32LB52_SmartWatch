@@ -96,6 +96,8 @@ typedef struct
     rt_err_t ui_snapshot_rc;
     rt_err_t last_submit_rc;
     rt_tick_t published_tick;
+    power_phase_progress_t submit_progress;
+    power_phase_progress_t result_progress;
 } app_power_snapshot_t;
 
 

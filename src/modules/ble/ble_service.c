@@ -1,5 +1,8 @@
 #include "ble_service.h"
 #include "ble_service_internal.h"
+#ifdef WATCH_BLE_HEALTH_ENABLED
+#include "ble_service_health.h"
+#endif
 #include "ble_port.h"
 #include "ble_protocol.h"
 #include "ble_task7_trace.h"
@@ -24,6 +27,13 @@
 #define BLE_GATT_STATUS_NOTIFY_MS       1000U  // 两次状态通知成功提交的最短间隔。
 #define BLE_GATT_TX_RETRY_MS              50U  // SDK提交重试的最短间隔。
 #define BLE_GATT_RESULT_TX_WAIT_MS       3000U  // 结果通知等待发送的预算。
+
+#ifdef WATCH_BLE_HEALTH_ENABLED
+#define BLE_HEALTH_RX_BUDGET_MS          300U  // 从 ATT 写入受理到本片终态。
+#define BLE_HEALTH_STATUS_BUDGET_MS     1500U  // 含 STATUS 的 1 秒限频及重试余量。
+#define BLE_HEALTH_TERMINAL_KEEP_MS     5000U  // 未被追踪的近期终态展示窗口。
+#define BLE_HEALTH_TX_HISTORY_CAPACITY    8U  // 每通道保留的发送终态数。
+#endif
 
 #define BLE_GATT_CONFIG_REFRESH_MS   250U  // 配置状态采样尝试间隔
 #define BLE_GATT_CONFIG_STALE_MS    1000U  // app 快照达到此年龄时降级
@@ -174,6 +184,10 @@ typedef struct
 
     uint32_t revision;     // 缓存或订阅状态变化时推进，避免清除新产生的pending。
     rt_tick_t pending_since; // 本轮待发送开始时间；主要用于RESULT发送预算。
+#ifdef WATCH_BLE_HEALTH_ENABLED
+    health_work_t health_tx;     // 发送等待的独立身份，STATUS 合并时保持不变。
+    uint16_t health_protocol_id; // 关联的 RESULT 帧内请求 ID，STATUS 为 0。
+#endif
 
     uint16_t length;       // RESULT为16，STATUS为20。
     uint8_t data[BLE_PROTOCOL_MAX_FRAME_BYTES]; // 项目拥有的编码值副本。
@@ -254,10 +268,23 @@ typedef struct
     uint32_t conn_epoch;
     uint8_t conn_idx;
     uint32_t revision;
+#ifdef WATCH_BLE_HEALTH_ENABLED
+    health_key_t health_key; // 调用 SDK 前复制，回执只可结算此身份。
+#endif
 
     uint16_t length;
     uint8_t data[BLE_PROTOCOL_MAX_FRAME_BYTES];
 } ble_gatt_tx_ticket_t;
+
+#ifdef WATCH_BLE_HEALTH_ENABLED
+typedef struct
+{
+    watch_ble_health_tx_terminal_t records[BLE_HEALTH_TX_HISTORY_CAPACITY]; // 环形归档。
+    unsigned int next;  // 下一笔终态的写入位置。
+    unsigned int count; // 仍可按身份查找的记录数。
+    uint32_t overwrites; // 容量覆盖累计数，饱和后保持上限。
+} ble_health_tx_history_t;
+#endif
 
 typedef struct
 {
@@ -308,6 +335,10 @@ typedef struct
 
     ble_gatt_shared_t gatt;      // 当前连接的缓存、订阅和待发送状态。
     ble_gatt_stats_t gatt_stats; // 本次启动累计的GATT诊断。
+#ifdef WATCH_BLE_HEALTH_ENABLED
+    uint32_t health_tx_next_id; // 本次启动的 TX 编号进度，断连时不清零。
+    ble_health_tx_history_t health_tx_history[BLE_GATT_TX_COUNT]; // 连同旧代际终态跨断连保留。
+#endif
 } ble_service_context_t;
 
 // BLE服务的唯一静态实例，仅在本文件内访问。
@@ -383,6 +414,12 @@ static uint32_t ble_gatt_next_revision(uint32_t revision);                  //�
 static int ble_gatt_channel_from_kind(watch_ble_gatt_value_t kind);         //将公开GATT类别映射到内部缓存通道
 
 static bool ble_gatt_current_locked(uint8_t conn_idx);                      //判断共享GATT状态是否属于当前可用连接
+#ifdef WATCH_BLE_HEALTH_ENABLED
+static void ble_health_tx_begin_locked(ble_gatt_tx_channel_t id, rt_tick_t now);
+static void ble_health_tx_end_locked(ble_gatt_tx_channel_t id, health_key_t expected,
+                                     watch_ble_health_tx_end_t reason, rt_tick_t now);
+static void ble_health_tx_close_locked(watch_ble_health_tx_end_t reason);
+#endif
 static void ble_gatt_reset_locked(uint32_t epoch, uint8_t conn_idx);        //建立新连接GATT初值，或关闭旧连接GATT状态
 static void ble_gatt_make_status_stale(uint8_t *frame);                     //把状态帧降级为“时间和运动均不可用/陈旧”
 
@@ -834,6 +871,10 @@ void ble_service_note_control(const watch_ble_control_event_t *event)
         * RESULT初始化为NO_RESULT；
         * STATUS初始化为暂不可用。
         */
+#ifdef WATCH_BLE_HEALTH_ENABLED
+        /* 清理前封存仍存在的旧等待。正常断连已归档时，此处没有待办。 */
+        ble_health_tx_close_locked(WATCH_BLE_HEALTH_TX_LINK_LOST);
+#endif
         ble_gatt_reset_locked(g_ble.facts.conn_epoch,g_ble.facts.conn_idx);
 #ifdef RT_USING_FINSH
         (void)ble_task7_trace_emit((watch_ble_trace_event_t){
@@ -875,6 +916,10 @@ void ble_service_note_control(const watch_ble_control_event_t *event)
             * 撤销订阅、读取缓存归属和待发送状态。
             * 不删除命令pending，由worker继续观察下游结果。
             */
+#ifdef WATCH_BLE_HEALTH_ENABLED
+            /* 发送取消使用 GATT 槽保存的原代际，RX 仍由 worker 确认终态。 */
+            ble_health_tx_close_locked(WATCH_BLE_HEALTH_TX_LINK_LOST);
+#endif
             ble_gatt_reset_locked(0U, WATCH_BLE_INVALID_CONN_IDX);
 #ifdef RT_USING_FINSH
             (void)ble_task7_trace_emit((watch_ble_trace_event_t){
@@ -1003,6 +1048,9 @@ void ble_service_note_control(const watch_ble_control_event_t *event)
         * 新增：故障下关闭项目GATT状态。
         * 即使accept_writes原本已经为0，也执行清理。
         */
+#ifdef WATCH_BLE_HEALTH_ENABLED
+        ble_health_tx_close_locked(WATCH_BLE_HEALTH_TX_FAULT);
+#endif
         ble_gatt_reset_locked(0U,WATCH_BLE_INVALID_CONN_IDX);
     }
 
@@ -1322,6 +1370,10 @@ rt_err_t ble_service_set_subscription(uint8_t conn_idx,watch_ble_gatt_value_t ki
              * 关闭通知：取消项目侧尚未提交的发送等待。
              * 保留读取缓存，手机仍可主动READ。
              */
+#ifdef WATCH_BLE_HEALTH_ENABLED
+            ble_health_tx_end_locked((ble_gatt_tx_channel_t)index, channel->health_tx.key,
+                                     WATCH_BLE_HEALTH_TX_CCCD_OFF, rt_tick_get());
+#endif
             channel->pending = false;
         }
         else if (index == BLE_GATT_TX_RESULT)
@@ -1347,6 +1399,9 @@ rt_err_t ble_service_set_subscription(uint8_t conn_idx,watch_ble_gatt_value_t ki
         {
             // 在实际建立发送等待时记录新的单调tick。
             channel->pending_since = rt_tick_get();
+#ifdef WATCH_BLE_HEALTH_ENABLED
+            ble_health_tx_begin_locked((ble_gatt_tx_channel_t)index, channel->pending_since);
+#endif
         }
         else
         {
@@ -2651,6 +2706,9 @@ static void ble_worker_enter_fault(const watch_ble_error_t *source)
 
     g_ble.accept_writes = 0U;
     // 故障下撤销项目GATT缓存归属、订阅和待发送状态。
+#ifdef WATCH_BLE_HEALTH_ENABLED
+    ble_health_tx_close_locked(WATCH_BLE_HEALTH_TX_FAULT);
+#endif
     ble_gatt_reset_locked(0U, WATCH_BLE_INVALID_CONN_IDX);
     // 真实故障优先，立即取消测试，保留历史注入计数。
     ble_test_update_locked(rt_tick_get(), RT_TRUE);
@@ -3251,6 +3309,11 @@ static void ble_command_finish(const ble_command_key_t *key, ble_protocol_result
         * encoded已在临界区外完成编码。
         * 这里只复制固定16字节，不再编码或调用SDK。
         */
+#ifdef WATCH_BLE_HEALTH_ENABLED
+        /* 若旧 RESULT 仍在等待，先按原身份归档替换，再接新缓存。 */
+        ble_health_tx_end_locked(BLE_GATT_TX_RESULT, channel->health_tx.key,
+                                 WATCH_BLE_HEALTH_TX_SUPERSEDED, rt_tick_get());
+#endif
         memcpy(channel->data,encoded,sizeof(encoded));
 
         channel->length = BLE_PROTOCOL_RESULT_BYTES;
@@ -3272,6 +3335,12 @@ static void ble_command_finish(const ble_command_key_t *key, ble_protocol_result
         channel->pending = channel->subscribed;
 
         channel->pending_since = channel->pending? rt_tick_get(): 0U;
+#ifdef WATCH_BLE_HEALTH_ENABLED
+        if (channel->pending)
+        {
+            ble_health_tx_begin_locked(BLE_GATT_TX_RESULT, channel->pending_since);
+        }
+#endif
     }
 
     rt_hw_interrupt_enable(level);
@@ -4102,6 +4171,343 @@ static rt_tick_t ble_gatt_ms_to_ticks(uint32_t milliseconds)
     return (ticks != 0U) ? ticks : 1U;
 }
 
+#ifdef WATCH_BLE_HEALTH_ENABLED
+/*
+ * 简介：比较两笔 BLE 工作的健康身份。
+ * 输入：left 和 right 为按值传入的身份。
+ * 返回值：代际和 ID 均相同时返回 true。
+ * 说明：同一 SDK 连接索引可以复用，因此不参与项目健康身份判断。
+ */
+static bool ble_health_same_key(health_key_t left, health_key_t right)
+{
+    return left.generation == right.generation && left.id == right.id;
+}
+
+/*
+ * 简介：为已经建立的 TX 等待分配健康凭据。
+ * 输入：id 为通道，now 为原 pending_since。
+ * 返回值：无。
+ * 说明：调用者持有 BLE 临界区。缓存版本变化和 SDK 重试不调用此函数。
+ */
+static void ble_health_tx_begin_locked(ble_gatt_tx_channel_t id, rt_tick_t now)
+{
+    ble_gatt_channel_state_t *channel = &g_ble.gatt.channel[id];
+
+    if (++g_ble.health_tx_next_id == 0U)
+    {
+        ++g_ble.health_tx_next_id; // 保留 0 作为无活动发送等待的标志。
+    }
+
+    channel->health_tx = (health_work_t){
+        .key = { .generation = g_ble.gatt.conn_epoch, .id = g_ble.health_tx_next_id },
+        .started_tick = (uint32_t)now,
+        .budget_ticks = (uint32_t)ble_gatt_ms_to_ticks(id == BLE_GATT_TX_RESULT
+                        ? BLE_GATT_RESULT_TX_WAIT_MS : BLE_HEALTH_STATUS_BUDGET_MS),
+    };
+    /* 与已缓存 RESULT 的帧内 ID 关联，重复订阅产生新的 TX ID。 */
+    channel->health_protocol_id = id == BLE_GATT_TX_RESULT ?
+        (uint16_t)((uint16_t)channel->data[2] | ((uint16_t)channel->data[3] << 8)) : 0U;
+}
+
+/*
+ * 简介：将与原身份匹配的 TX 等待归档一次。
+ * 输入：id 为通道，expected 为原待办身份，reason 为实际结束原因，
+ *       now 为实际结束时刻。
+ * 返回值：无。
+ * 说明：调用者持有 BLE 临界区。先归档再清健康凭据，旧回执不会覆盖新待办。
+ */
+static void ble_health_tx_end_locked(ble_gatt_tx_channel_t id, health_key_t expected,
+                                     watch_ble_health_tx_end_t reason, rt_tick_t now)
+{
+    ble_gatt_channel_state_t *channel = &g_ble.gatt.channel[id];
+    if (expected.id == 0U || !ble_health_same_key(expected, channel->health_tx.key))
+    {
+        return;
+    }
+
+    health_terminal_kind_t kind = HEALTH_TERMINAL_CANCELLED;
+    if (reason == WATCH_BLE_HEALTH_TX_SDK_ACCEPTED)
+    {
+        kind = HEALTH_TERMINAL_SUCCESS;
+    }
+    else if (reason == WATCH_BLE_HEALTH_TX_EXPIRED || reason == WATCH_BLE_HEALTH_TX_FAULT)
+    {
+        kind = HEALTH_TERMINAL_FAILED;
+    }
+
+    ble_health_tx_history_t *history = &g_ble.health_tx_history[id];
+    history->records[history->next] = (watch_ble_health_tx_terminal_t){
+        .terminal = { .kind = kind, .work = channel->health_tx, .happened_tick = (uint32_t)now },
+        .reason = reason,
+        .protocol_id = channel->health_protocol_id,
+    };
+    history->next = (history->next + 1U) % BLE_HEALTH_TX_HISTORY_CAPACITY;
+    if (history->count < BLE_HEALTH_TX_HISTORY_CAPACITY)
+    {
+        ++history->count;
+    }
+    else if (history->overwrites != UINT32_MAX)
+    {
+        ++history->overwrites;
+    }
+    channel->health_tx = (health_work_t){0};
+    channel->health_protocol_id = 0U;
+}
+
+/*
+ * 简介：在清除 GATT 连接态之前归档仍在等待的两个 TX 通道。
+ * 输入：reason 为连接关闭或服务故障原因。
+ * 返回值：无。
+ * 说明：调用者持有 BLE 临界区。连接清理可能重复，只有仍有原 ID 时才归档。
+ */
+static void ble_health_tx_close_locked(watch_ble_health_tx_end_t reason)
+{
+    const rt_tick_t now = rt_tick_get();
+    for (unsigned int i = 0; i < BLE_GATT_TX_COUNT; ++i)
+    {
+        ble_health_tx_end_locked((ble_gatt_tx_channel_t)i,
+                                 g_ble.gatt.channel[i].health_tx.key, reason, now);
+    }
+}
+
+/*
+ * 简介：用原 ATT 写入记录构造 RX 健康凭据。
+ * 输入：record 为已受理写入，budget_ticks 为固定 RX 健康预算。
+ * 返回值：原代际、请求 ID 和受理时刻构成的工作副本。
+ * 说明：出队不会改变起点，COMMAND 只观察该片处理。
+ */
+static health_work_t ble_health_rx_work(const watch_ble_write_result_t *record,
+                                        uint32_t budget_ticks)
+{
+    return (health_work_t){
+        .key = { .generation = record->conn_epoch, .id = record->request_id },
+        .started_tick = (uint32_t)record->received_tick,
+        .budget_ticks = budget_ticks,
+    };
+}
+
+/*
+ * 简介：从原写入结果表选择 RX 待办和终态。
+ * 输入：open 为可空的旧待办身份，now 为取样 tick，out 为已清零输出。
+ * 返回值：无。
+ * 说明：调用者持有 BLE 临界区。扫描固定槽位，只复制元数据，不复制载荷。
+ */
+static void ble_health_read_rx_locked(const health_key_t *open, uint32_t now,
+                                      health_observation_t *out)
+{
+    const watch_ble_write_result_t *pending = RT_NULL;
+    const watch_ble_write_result_t *terminal = RT_NULL;
+    bool pending_matches = false;
+    bool terminal_matches = false;
+    const uint32_t budget = (uint32_t)ble_gatt_ms_to_ticks(BLE_HEALTH_RX_BUDGET_MS);
+    const uint32_t keep = (uint32_t)ble_gatt_ms_to_ticks(BLE_HEALTH_TERMINAL_KEEP_MS);
+
+    for (unsigned int i = 0; i < WATCH_BLE_RESULT_CAPACITY; ++i)
+    {
+        const watch_ble_write_result_t *record = &g_ble.results[i];
+        if (record->request_id == 0U)
+        {
+            continue;
+        }
+        const health_key_t key = { record->conn_epoch, record->request_id };
+        const bool matches = open != RT_NULL && ble_health_same_key(*open, key);
+        if (record->state == WATCH_BLE_WRITE_PENDING)
+        {
+            const uint32_t age = now - (uint32_t)record->received_tick;
+            if (matches || (!pending_matches && (pending == RT_NULL ||
+                age > now - (uint32_t)pending->received_tick ||
+                (record->received_tick == pending->received_tick &&
+                 pending->request_id - record->request_id < 0x80000000U))))
+            {
+                pending = record;
+                pending_matches = matches;
+            }
+        }
+        else if (record->state == WATCH_BLE_WRITE_SUCCEEDED ||
+                 record->state == WATCH_BLE_WRITE_FAILED ||
+                 record->state == WATCH_BLE_WRITE_DISCARDED)
+        {
+            const uint32_t age = now - (uint32_t)record->completed_tick;
+            if (matches || (!terminal_matches && age < keep && (terminal == RT_NULL ||
+                age < now - (uint32_t)terminal->completed_tick ||
+                (record->completed_tick == terminal->completed_tick &&
+                 record->request_id - terminal->request_id < 0x80000000U))))
+            {
+                terminal = record;
+                terminal_matches = matches;
+            }
+        }
+    }
+
+    if (pending != RT_NULL)
+    {
+        out->pending_valid = true;
+        out->pending = ble_health_rx_work(pending, budget);
+    }
+    if (terminal != RT_NULL)
+    {
+        /* 断连后仍等 worker 的真实 DISCARDED 记录，再映射为取消。 */
+        health_terminal_kind_t kind = HEALTH_TERMINAL_FAILED;
+        if (terminal->state == WATCH_BLE_WRITE_SUCCEEDED)
+        {
+            kind = HEALTH_TERMINAL_SUCCESS;
+        }
+        else if (terminal->state == WATCH_BLE_WRITE_DISCARDED)
+        {
+            kind = HEALTH_TERMINAL_CANCELLED;
+        }
+        out->terminal = (health_terminal_t){
+            .kind = kind, .work = ble_health_rx_work(terminal, budget),
+            .happened_tick = (uint32_t)terminal->completed_tick,
+        };
+    }
+}
+
+/*
+ * 简介：选择一个 TX 通道的活动等待和可用终态。
+ * 输入：id 为通道，open 为可空的旧待办身份，now 为取样 tick，
+ *       out 和 diag 为已清零输出。
+ * 返回值：通道状态与健康凭据一致时返回 true。
+ * 说明：调用者持有 BLE 临界区。旧 ID 优先，其他历史只在保留期内用于展示。
+ */
+static bool ble_health_read_tx_locked(ble_gatt_tx_channel_t id, const health_key_t *open,
+                                      uint32_t now, health_observation_t *out,
+                                      watch_ble_health_tx_diag_t *diag)
+{
+    const ble_gatt_channel_state_t *channel = &g_ble.gatt.channel[id];
+    const ble_health_tx_history_t *history = &g_ble.health_tx_history[id];
+    const uint32_t keep = (uint32_t)ble_gatt_ms_to_ticks(BLE_HEALTH_TERMINAL_KEEP_MS);
+
+    if (channel->subscribed && channel->pending && channel->health_tx.key.id != 0U)
+    {
+        out->pending_valid = true;
+        out->pending = channel->health_tx;
+        diag->pending_protocol_id = channel->health_protocol_id;
+    }
+    diag->history_overwrites = history->overwrites;
+    for (unsigned int i = 0; i < history->count; ++i)
+    {
+        const unsigned int index =
+            (history->next + BLE_HEALTH_TX_HISTORY_CAPACITY - 1U - i) % BLE_HEALTH_TX_HISTORY_CAPACITY;
+        const watch_ble_health_tx_terminal_t *entry = &history->records[index];
+        if (open != RT_NULL && ble_health_same_key(*open, entry->terminal.work.key))
+        {
+            diag->last = *entry;
+            break;
+        }
+        if (diag->last.terminal.kind == HEALTH_TERMINAL_NONE &&
+            now - entry->terminal.happened_tick < keep)
+        {
+            diag->last = *entry;
+        }
+    }
+    out->terminal = diag->last.terminal;
+    /* 活动槽缺少凭据时标记证据缺口，不能误报空闲。 */
+    return channel->pending == out->pending_valid &&
+           (out->pending_valid
+                ? out->pending.key.generation == g_ble.gatt.conn_epoch &&
+                  out->pending.started_tick == (uint32_t)channel->pending_since
+                : channel->health_tx.key.id == 0U);
+}
+
+/*
+ * 简介：填充单项观测的状态、工作模式及归属代际。
+ * 输入：view 为已选出证据的观测，open 为可空的旧待办身份，
+ *       service_state 为无事务时的来源状态，link_epoch 为实时连接代际。
+ * 返回值：无。
+ * 说明：故障时仍允许旧待办及其匹配终态结算，证据耗尽后报告来源缺失。
+ */
+static void ble_health_set_view(health_observation_t *view, const health_key_t *open,
+                                 health_view_state_t service_state, uint32_t link_epoch)
+{
+    const bool has_terminal = view->terminal.kind != HEALTH_TERMINAL_NONE;
+    const bool matches = open != RT_NULL && has_terminal &&
+                         ble_health_same_key(*open, view->terminal.work.key);
+
+    view->generation = link_epoch;
+    view->state = service_state;
+    view->mode = HEALTH_MODE_IDLE;
+    if (view->pending_valid)
+    {
+        view->state = HEALTH_VIEW_READY;
+        view->mode = HEALTH_MODE_RUNNING;
+        view->generation = view->pending.key.generation;
+    }
+    else if (matches)
+    {
+        view->state = HEALTH_VIEW_READY;
+    }
+}
+
+/*
+ * 简介：从一致的 BLE 快照提取 RX、RESULT TX 和 STATUS TX 的进展。
+ * 输入：三个 open 为可空的旧待办身份，out 为非空可写副本。
+ * 返回值：成功复制为 RT_EOK，输出为空为 -RT_EINVAL。
+ * 说明：读取端不改变待办。故障用原项目错误码和分项观测状态表示。
+ */
+rt_err_t ble_service_health_read(const health_key_t *rx_open,
+                                const health_key_t *result_open,
+                                const health_key_t *status_open,
+                                watch_ble_health_snapshot_t *out)
+{
+    if (out == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+
+    memset(out, 0, sizeof(*out));
+    const rt_base_t level = rt_hw_interrupt_disable();
+    const uint32_t now = (uint32_t)rt_tick_get();
+    health_view_state_t service_state = HEALTH_VIEW_STARTING;
+
+    out->link.conn_epoch = g_ble.facts.conn_epoch;
+    out->link.connected = g_ble.facts.connected != 0U;
+    out->link.result_subscribed = g_ble.gatt.channel[BLE_GATT_TX_RESULT].subscribed;
+    out->link.status_subscribed = g_ble.gatt.channel[BLE_GATT_TX_STATUS].subscribed;
+
+    if (g_ble.facts.fault != 0U || g_ble.published.state == WATCH_BLE_STATE_FAULT)
+    {
+        service_state = HEALTH_VIEW_MISSING;
+        const rt_err_t error = g_ble.facts.fault != 0U ?
+            g_ble.facts.error.project_error : g_ble.published.last_error.project_error;
+        out->link.error = error != RT_EOK ? error : -RT_ERROR;
+    }
+    else if (g_ble.resources_ready != 0U && g_ble.facts.ready != 0U &&
+             g_ble.accept_writes != 0U)
+    {
+        /* 服务可用即可允许无事务空闲，连接和订阅均不是就绪前提。 */
+        service_state = HEALTH_VIEW_READY;
+    }
+
+    ble_health_read_rx_locked(rx_open, now, &out->rx);
+    const bool result_valid = ble_health_read_tx_locked(BLE_GATT_TX_RESULT, result_open, now,
+                                                         &out->result_tx, &out->result_diag);
+    const bool status_valid = ble_health_read_tx_locked(BLE_GATT_TX_STATUS, status_open, now,
+                                                         &out->status_tx, &out->status_diag);
+    rt_hw_interrupt_enable(level);
+
+    ble_health_set_view(&out->rx, rx_open, service_state, out->link.conn_epoch);
+    if (result_valid)
+    {
+        ble_health_set_view(&out->result_tx, result_open, service_state, out->link.conn_epoch);
+    }
+    else
+    {
+        out->result_tx = (health_observation_t){ .state = HEALTH_VIEW_MISSING };
+    }
+    if (status_valid)
+    {
+        ble_health_set_view(&out->status_tx, status_open, service_state, out->link.conn_epoch);
+    }
+    else
+    {
+        out->status_tx = (health_observation_t){ .state = HEALTH_VIEW_MISSING };
+    }
+    return RT_EOK;
+}
+#endif
+
+
 /*
  * 简介：推进非0版本号。
  * 说明：不把它当事件累计计数。
@@ -4813,6 +5219,13 @@ static void ble_gatt_refresh_status(rt_tick_t now)
                 channel->pending_since = now;
             }
 
+#ifdef WATCH_BLE_HEALTH_ENABLED
+            if (!channel->pending)
+            {
+                /* STATUS 合并只改缓存版本，不重开健康期限。 */
+                ble_health_tx_begin_locked(BLE_GATT_TX_STATUS, channel->pending_since);
+            }
+#endif
             channel->pending = true;
         }
         else
@@ -4966,6 +5379,10 @@ static void ble_gatt_notify_one(ble_gatt_tx_channel_t channel_id,rt_tick_t now)
     if (channel_id == BLE_GATT_TX_RESULT &&
         (rt_tick_t)(now - channel->pending_since) >=result_wait_ticks)
     {
+#ifdef WATCH_BLE_HEALTH_ENABLED
+        ble_health_tx_end_locked(channel_id, channel->health_tx.key,
+                                 WATCH_BLE_HEALTH_TX_EXPIRED, now);
+#endif
         channel->pending = false;
         channel->pending_since = 0U;
 
@@ -4994,6 +5411,9 @@ static void ble_gatt_notify_one(ble_gatt_tx_channel_t channel_id,rt_tick_t now)
     ticket.conn_epoch = g_ble.gatt.conn_epoch;
     ticket.conn_idx = g_ble.gatt.conn_idx;
     ticket.revision = channel->revision;
+#ifdef WATCH_BLE_HEALTH_ENABLED
+    ticket.health_key = channel->health_tx.key;
+#endif
     ticket.length = channel->length;
 
     memcpy(ticket.data,channel->data,ticket.length);
@@ -5055,6 +5475,10 @@ static void ble_gatt_notify_one(ble_gatt_tx_channel_t channel_id,rt_tick_t now)
         (rt_tick_t)(now - channel->pending_since) >=
         result_wait_ticks)
     {
+#ifdef WATCH_BLE_HEALTH_ENABLED
+        ble_health_tx_end_locked(channel_id, ticket.health_key,
+                                 WATCH_BLE_HEALTH_TX_EXPIRED, now);
+#endif
         channel->pending = false;
         channel->pending_since = 0U;
 
@@ -5185,6 +5609,11 @@ static void ble_gatt_notify_one(ble_gatt_tx_channel_t channel_id,rt_tick_t now)
         if (result == (int)ticket.length)
         {
             // 只完成本次票据对应版本的发送等待。
+#ifdef WATCH_BLE_HEALTH_ENABLED
+            /* 只记 SDK 接纳。断连、退订或替换后的回执不能改写旧先结算结果。 */
+            ble_health_tx_end_locked(channel_id, ticket.health_key,
+                                     WATCH_BLE_HEALTH_TX_SDK_ACCEPTED, completed_tick);
+#endif
             channel->pending = false;
             channel->pending_since = 0U;
         }
@@ -5198,6 +5627,10 @@ static void ble_gatt_notify_one(ble_gatt_tx_channel_t channel_id,rt_tick_t now)
              * SDK返回时已经达到发送等待预算。
              * 结束本轮等待，不改变业务结果。
              */
+#ifdef WATCH_BLE_HEALTH_ENABLED
+            ble_health_tx_end_locked(channel_id, ticket.health_key,
+                                     WATCH_BLE_HEALTH_TX_EXPIRED, completed_tick);
+#endif
             channel->pending = false;
             channel->pending_since = 0U;
 

@@ -6,6 +6,9 @@
 #include <string.h>
 #include "config_codec.h"
 #include "config_service.h"
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_HEALTH_TEST_ENABLE
+#include "config_service_health.h"
+#endif
 
 static int cfg_diag(int argc, char **argv);     //执行配置区的设备探测或只读扫描
 static int cfg_diag_usage(void);                //分行显示用法，让串口输出保持简短
@@ -325,6 +328,15 @@ static int cfg_diag(int argc, char **argv)
         return result;
     }
 
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_HEALTH_TEST_ENABLE
+    if (strcmp(argv[1], "health_omit_once") == 0)
+    {
+        result = argc == 2 ? config_service_health_arm_omit_once() : -RT_EINVAL;
+        rt_kprintf("[CFG][HEALTH] omit_arm_rc=%d\n", (int)result);
+        return result;
+    }
+#endif
+
     if (strcmp(argv[1], "ram_start") == 0)
     {
         // 只启动 worker。RAM 卷的加载结果由 ram_status 查看。
@@ -390,6 +402,9 @@ static int cfg_diag_usage(void)
     rt_kprintf("usage: cfg_diag probe | scan\n");
     rt_kprintf("       cfg_diag ram_start | ram_status | ram_reload\n");
     rt_kprintf("       cfg_diag ram_save50 | ram_save60\n");
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_HEALTH_TEST_ENABLE
+    rt_kprintf("       cfg_diag health_omit_once\n");
+#endif
 
 #if WATCH_CONFIG_TEST_ENABLE
     // 显示诊断固件支持的测试命令。

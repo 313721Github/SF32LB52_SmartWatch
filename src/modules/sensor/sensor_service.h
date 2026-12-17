@@ -26,6 +26,8 @@ rt_bool_t sensor_service_is_running(void);                                      
 
 rt_err_t sensor_service_get_snapshot(sensor_snapshot_t *snapshot);                          //把最新一致快照复制到调用者缓冲区
 
+rt_err_t sensor_service_get_health_view(sensor_health_view_t *out);                         //一次取得三器件健康副本。失败时保留 out 原值
+
 rt_err_t sensor_service_get_stats(sensor_service_stats_t *stats);                           //复制统一服务累计统计
 
 rt_err_t sensor_service_request_probe(rt_uint32_t device_mask);                             //请求sensor线程重探指定器件

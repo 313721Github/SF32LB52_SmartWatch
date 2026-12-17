@@ -10,6 +10,44 @@
 #include "ui_display.h"
 #include <string.h>
 
+#ifndef UI_HEALTH_TEST_ENABLED
+#define UI_HEALTH_TEST_ENABLED 0 // 仅在诊断候选中启用，普通观测由板型开关控制。
+#endif
+
+#if defined(WATCH_EVENT_HEALTH_ENABLED) && UI_HEALTH_TEST_ENABLED && defined(RT_USING_FINSH)
+#define UI_HEALTH_PROBE_ENABLED 1
+#else
+#define UI_HEALTH_PROBE_ENABLED 0
+#endif
+
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+#include "health_event_source.h"
+
+typedef struct
+{
+    ui_event_t event;          // 原业务事件与手势时间戳，按值传递。
+    health_work_t health;      // 当前 UI 请求的原始身份、起点和预算。
+#if UI_HEALTH_PROBE_ENABLED
+    uint32_t delay_ticks;      // 诊断探针的总延迟，普通消息为 0。
+#endif
+} ui_queue_msg_t;
+
+static health_event_source_t g_ui_event_health; // UI 队列的待办、终态和统计。
+#else
+typedef ui_event_t ui_queue_msg_t;
+#endif
+
+#if UI_HEALTH_PROBE_ENABLED
+#define UI_HEALTH_DELAY_MIN_MS 800U
+#define UI_HEALTH_DELAY_MAX_MS 1000U
+
+/* occupied 跨生产者与消费者，暂存消息和释放点只由 UI 线程访问。 */
+static bool g_ui_health_probe_occupied; // 从探针预置到完成结案持续占用，防止同时接纳第二条。
+static bool g_ui_health_deferred; // 探针已经出队，UI 线程正在等它到期。
+static ui_queue_msg_t g_ui_health_message; // 暂存的原私有队列消息，含原 ID。
+static uint32_t g_ui_health_release_tick; // 原投递 tick 加诊断延迟得到的释放点。
+#endif
+
 #ifdef RT_USING_FINSH
 #include "finsh.h"
 #endif
@@ -119,7 +157,7 @@ static rt_err_t ui_runtime_capture_display_info(void);                          
 static void ui_runtime_thread_fail(ui_failure_stage_t stage,rt_err_t error);                        //ui线程失败处理
 static int ui_stats(void);                                                                          //shell函数声明
 
-static rt_err_t ui_runtime_handle_event(const ui_event_t *event);                                   //ui事件处理函数
+static rt_err_t ui_runtime_handle_event(const ui_event_t *event, bool *cancelled);                  //ui事件处理函数
 static void ui_runtime_update_event_stats(
     const ui_event_t *event,
     rt_tick_t queue_latency_ticks,
@@ -178,7 +216,10 @@ rt_err_t ui_runtime_init(void)
     g_ui_runtime_context.g_ui_wait_sample_valid=RT_FALSE;
 
     //创建ui队列
-    g_ui_event_queue = rt_mq_create(UI_EVENT_QUEUE_NAME, sizeof(ui_event_t), UI_EVENT_QUEUE_DEPTH, RT_IPC_FLAG_FIFO);
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+    health_event_start(&g_ui_event_health);
+#endif
+    g_ui_event_queue = rt_mq_create(UI_EVENT_QUEUE_NAME, sizeof(ui_queue_msg_t), UI_EVENT_QUEUE_DEPTH, RT_IPC_FLAG_FIFO);
     if (g_ui_event_queue == RT_NULL)
     {
         ui_runtime_thread_fail(UI_FAILURE_QUEUE_CREATE,-RT_ENOMEM);
@@ -246,16 +287,38 @@ rt_err_t ui_runtime_init(void)
 
 
 
-/*简介：ui事件投递入口
-  输入：event：ui事件
-  返回值：rt_err_t：错误类型
-*/
-rt_err_t ui_event_post(const ui_event_t *event)
+#if UI_HEALTH_PROBE_ENABLED
+/*
+ * 简介：归还唯一的 UI 延迟探针占用权。
+ * 输入：无。
+ * 返回值：无。
+ * 说明：发送失败由生产者归还。探针完成后由 UI 消费者归还。
+ */
+static void ui_health_probe_release(void)
+{
+    const rt_base_t level = rt_hw_interrupt_disable();
+    g_ui_health_probe_occupied = false;
+    rt_hw_interrupt_enable(level);
+}
+#endif
+
+/*
+ * 简介：校验并投递普通 UI 消息或专用健康探针。
+ * 输入：event 为非空业务事件。诊断版中 delay_ticks 为非零探针延迟，
+ *       accepted 为可空输出，成功入队时返回原请求凭据。
+ * 返回值：接纳返回 RT_EOK，非法消息、来源未就绪、探针忙或队列拒绝时返回对应错误。
+ * 说明：短临界区只更新状态。队列发送始终在临界区外，探针发送失败会归还占用。
+ */
+static rt_err_t ui_event_post_internal(const ui_event_t *event
+#if UI_HEALTH_PROBE_ENABLED
+                                      , uint32_t delay_ticks, health_work_t *accepted
+#endif
+                                      )
 {
     rt_mq_t queue;
     rt_bool_t queue_ready;
     ui_runtime_state_t state;
-    ui_event_t queued_event;
+    ui_queue_msg_t message;
     rt_err_t result;
     rt_base_t level;
 
@@ -268,7 +331,11 @@ rt_err_t ui_event_post(const ui_event_t *event)
     ui_runtime_stat_increment(&g_ui_runtime_context.stats.post_attempt);
 
     //检查事件合法性
-    if(ui_event_is_valid(event)!=RT_TRUE)
+    if (ui_event_is_valid(event) != RT_TRUE
+#if UI_HEALTH_PROBE_ENABLED
+        || ((event->type == UI_ACTION_HEALTH_PROBE) != (delay_ticks != 0U))
+#endif
+       )
     {
         ui_runtime_stat_increment(&g_ui_runtime_context.stats.invalid);
 
@@ -299,12 +366,54 @@ rt_err_t ui_event_post(const ui_event_t *event)
         ui_runtime_stat_increment(&g_ui_runtime_context.stats.dropped);
         return -RT_EBUSY;
     }
-    //投递事件
-    queued_event = *event;
-    result = rt_mq_send(
-        queue,
-        &queued_event,
-        sizeof(queued_event));
+#if UI_HEALTH_PROBE_ENABLED
+    if (delay_ticks != 0U)
+    {
+        level = rt_hw_interrupt_disable();
+        if (g_ui_health_probe_occupied)
+        {
+            rt_hw_interrupt_enable(level);
+            ui_runtime_stat_increment(&g_ui_runtime_context.stats.dropped);
+            return -RT_EBUSY;
+        }
+        g_ui_health_probe_occupied = true;
+        rt_hw_interrupt_enable(level);
+    }
+#endif
+
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+    message.event = *event;
+    message.health = health_event_reserve(&g_ui_event_health,
+                        (uint32_t)rt_tick_from_millisecond(HEALTH_EVENT_BUDGET_MS));
+#else
+    message = *event;
+#endif
+#if UI_HEALTH_PROBE_ENABLED
+    message.delay_ticks = delay_ticks;
+    /* 探针必须能按 ID 关联超时和恢复。缺少跟踪槽时撤销本次诊断。 */
+    if (delay_ticks != 0U && message.health.key.id == 0U)
+    {
+        health_event_post_result(&g_ui_event_health, &message.health, -RT_EFULL);
+        ui_health_probe_release();
+        ui_runtime_stat_increment(&g_ui_runtime_context.stats.dropped);
+        return -RT_EFULL;
+    }
+#endif
+
+    result = rt_mq_send(queue, &message, sizeof(message));
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+    health_event_post_result(&g_ui_event_health, &message.health, result);
+#endif
+#if UI_HEALTH_PROBE_ENABLED
+    if (delay_ticks != 0U && result != RT_EOK)
+    {
+        ui_health_probe_release();
+    }
+    if (result == RT_EOK && accepted != RT_NULL)
+    {
+        *accepted = message.health;
+    }
+#endif
     if(result!=RT_EOK)
     {
         /*
@@ -320,6 +429,51 @@ rt_err_t ui_event_post(const ui_event_t *event)
     return RT_EOK;
 
 }
+
+/*
+ * 简介：公开的非阻塞 UI 事件投递入口。
+ * 输入：event 为调用者持有的非空事件，队列按值复制。
+ * 返回值：成功入队返回 RT_EOK，其他情况返回投递错误。
+ * 说明：公开入口只投递普通事件。延迟探针由专用诊断入口提交。
+ */
+rt_err_t ui_event_post(const ui_event_t *event)
+{
+#if UI_HEALTH_PROBE_ENABLED
+    return ui_event_post_internal(event, 0U, RT_NULL);
+#else
+    return ui_event_post_internal(event);
+#endif
+}
+
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+/*
+ * 简介：将 UI 生命周期和队列进展转换成健康观测。
+ * 输入：tracked 为可空的待对账身份，out 和 stats 为非空输出。
+ * 返回值：UI 初始化失败时优先返回保存的错误码，其他情况返回公共来源的读取结果。
+ * 说明：启动中发布 STARTING，初始化失败发布 MISSING，并保留 UI 的实际错误。
+ */
+rt_err_t ui_event_health_read(const health_key_t *tracked, health_observation_t *out,
+                              health_event_stats_t *stats)
+{
+    const rt_base_t level = rt_hw_interrupt_disable();
+    const ui_runtime_state_t state = g_ui_runtime_context.stats.state;
+    const rt_err_t runtime_error = g_ui_runtime_context.stats.last_error;
+    rt_hw_interrupt_enable(level);
+
+    health_view_state_t view = HEALTH_VIEW_MISSING;
+    if (state == UI_RUNTIME_STATE_READY)
+    {
+        view = HEALTH_VIEW_READY;
+    }
+    else if (state == UI_RUNTIME_STATE_STARTING || state == UI_RUNTIME_STATE_STOPPED)
+    {
+        view = HEALTH_VIEW_STARTING;
+    }
+
+    const rt_err_t rc = health_event_read(&g_ui_event_health, view, tracked, out, stats);
+    return state == UI_RUNTIME_STATE_FAILED && runtime_error != RT_EOK ? runtime_error : rc;
+}
+#endif
 
 /*简介：回调注册函数
   输入：handler:回调函数句柄
@@ -741,6 +895,87 @@ static void ui_runtime_publish_power_view(void)
     rt_hw_interrupt_enable(level);
 }
 
+/*
+ * 简介：执行一条已领取的 UI 消息，并记录实际处理终态。
+ * 输入：message 为当前出队或到期取回的私有队列消息。
+ * 返回值：无。
+ * 说明：只有处理函数返回后才按原 ID 结案。探针结案后归还专用槽。
+ */
+static void ui_runtime_execute_message(const ui_queue_msg_t *message)
+{
+    bool cancelled = false;
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+    const rt_err_t rc = ui_runtime_handle_event(&message->event, &cancelled);
+    const health_terminal_kind_t kind = rc != RT_EOK ? HEALTH_TERMINAL_FAILED :
+        (cancelled ? HEALTH_TERMINAL_CANCELLED : HEALTH_TERMINAL_SUCCESS);
+    const uint32_t completed = (uint32_t)rt_tick_get();
+    health_event_finish(&g_ui_event_health, &message->health, kind, completed);
+#if UI_HEALTH_PROBE_ENABLED
+    if (message->delay_ticks != 0U)
+    {
+        ui_health_probe_release();
+        rt_kprintf("[UI][HEALTH_PROBE][DONE] generation=%u id=%u tick=%u rc=%d\n",
+                   (unsigned int)message->health.key.generation,
+                   (unsigned int)message->health.key.id, (unsigned int)completed, (int)rc);
+    }
+#endif
+#else
+    (void)ui_runtime_handle_event(message, &cancelled);
+#endif
+}
+
+/*
+ * 简介：统一派发首条及批量出队的 UI 消息。
+ * 输入：message 为本次已成功出队的消息。
+ * 返回值：无。
+ * 说明：普通消息立即执行。延迟探针保持 ACTIVE，并暂存原消息和绝对释放 tick。
+ */
+static void ui_runtime_dispatch_message(const ui_queue_msg_t *message)
+{
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+    health_event_claim(&g_ui_event_health, &message->health);
+#endif
+#if UI_HEALTH_PROBE_ENABLED
+    if (message->delay_ticks != 0U)
+    {
+        /* 延迟从原投递时刻起算，排队时间已包含在内，原预算继续计时。 */
+        g_ui_health_message = *message;
+        g_ui_health_release_tick = message->health.started_tick + message->delay_ticks;
+        g_ui_health_deferred = true;
+        return;
+    }
+#endif
+    ui_runtime_execute_message(message);
+}
+
+#if UI_HEALTH_PROBE_ENABLED
+/*
+ * 简介：处理到期诊断探针并调整下一次队列等待。
+ * 输入：wait_ticks 为根据 LVGL 节拍算出的原等待长度。
+ * 返回值：无待处理探针或已执行到期探针时返回原等待长度，仍需等待时返回较短的期限。
+ * 说明：仅 UI 线程访问暂存槽。到期后只执行原消息一次，支持单调 tick 回绕。
+ */
+static rt_tick_t ui_health_service_probe(rt_tick_t wait_ticks)
+{
+    if (!g_ui_health_deferred)
+    {
+        return wait_ticks;
+    }
+
+    const uint32_t now = (uint32_t)rt_tick_get();
+    /* 半范围比较支持回绕。先清除等待标记，再走统一执行路径。 */
+    if (now - g_ui_health_release_tick < 0x80000000U)
+    {
+        g_ui_health_deferred = false;
+        ui_runtime_execute_message(&g_ui_health_message);
+        return wait_ticks;
+    }
+
+    const uint32_t remaining = g_ui_health_release_tick - now;
+    return remaining < wait_ticks ? (rt_tick_t)remaining : wait_ticks;
+}
+#endif
+
 /*简介：ui线程入口
   输入：parameter:用户参数
   返回值：无
@@ -752,7 +987,7 @@ static void ui_thread_entry(void *parameter)
     rt_uint32_t wait_ms;
     rt_base_t level;
     rt_tick_t wait_ticks;
-    ui_event_t event;
+    ui_queue_msg_t message;
     rt_uint32_t batch_count;
 
     (void)parameter;
@@ -965,7 +1200,11 @@ static void ui_thread_entry(void *parameter)
         * 该消息队列等待替代原来的rt_thread_mdelay()，
         * 不能在本轮末尾再进行一次相同延时。
         */
-        result=rt_mq_recv(g_ui_event_queue,&event,sizeof(event),wait_ticks);
+#if UI_HEALTH_PROBE_ENABLED
+        /* 只缩短本轮队列等待，下一轮仍会正常推进显示和输入。 */
+        wait_ticks = ui_health_service_probe(wait_ticks);
+#endif
+        result=rt_mq_recv(g_ui_event_queue,&message,sizeof(message),wait_ticks);
         if (result == RT_EOK)
         {
             /*
@@ -974,7 +1213,7 @@ static void ui_thread_entry(void *parameter)
             * consumed、延迟、late、handled和handle_fail
             * 由ui_runtime_handle_event()统一更新。
             */
-            (void)ui_runtime_handle_event(&event);
+            ui_runtime_dispatch_message(&message);
             /*
             * 第一条已经处理，因此batch_count从1开始。
             * UI_EVENT_BATCH_MAX为4时，本轮最多再处理3条。
@@ -987,11 +1226,11 @@ static void ui_thread_entry(void *parameter)
                 * 这样可以处理短时突发，但不会因为队列中持续有消息
                 * 而长时间阻止下一次lv_task_handler()运行。
                 */
-                result = rt_mq_recv(g_ui_event_queue,&event,sizeof(event),0);
+                result = rt_mq_recv(g_ui_event_queue,&message,sizeof(message),0);
 
                 if (result == RT_EOK)
                 {
-                    (void)ui_runtime_handle_event(&event);
+                    ui_runtime_dispatch_message(&message);
                 }
                 else if (result == -RT_ETIMEOUT)
                 {
@@ -1109,11 +1348,13 @@ static rt_bool_t ui_runtime_should_suppress_input(const ui_event_t *event)
     return old_for_ui || old_for_app;
 }
 
-/* 简介：处理一条已经从ui_evt成功取出的UI事件
- * 输入：event：ui事件
- * 返回值：rt_err_t：错误类型
+/*
+ * 简介：处理一条已出队的 UI 事件并标记预期取消。
+ * 输入：event 为本轮事件，cancelled 为非空输出，用于标记输入门或触摸诊断模式主动忽略。
+ * 返回值：处理成功或按规则忽略返回 RT_EOK，处理失败返回相应错误。
+ * 说明：页面处理返回是 UI 事件的结案点。面板读回及首帧由显示监测路径确认。
  */
-static rt_err_t ui_runtime_handle_event(const ui_event_t *event)
+static rt_err_t ui_runtime_handle_event(const ui_event_t *event, bool *cancelled)
 {
 
     rt_tick_t dequeue_tick;
@@ -1123,6 +1364,7 @@ static rt_err_t ui_runtime_handle_event(const ui_event_t *event)
     rt_bool_t event_valid;
     rt_err_t handle_result;
     rt_bool_t input_suppressed = RT_FALSE;  //每条出队事件独立判断
+    *cancelled = false;
 
 
     /*
@@ -1162,6 +1404,7 @@ static rt_err_t ui_runtime_handle_event(const ui_event_t *event)
         handle_result = RT_EOK;
          /* 合法事件已消费。统一统计时按门控终态记账。 */
         input_suppressed = RT_TRUE;
+        *cancelled = true;
     }
     else
     {
@@ -1171,6 +1414,11 @@ static rt_err_t ui_runtime_handle_event(const ui_event_t *event)
          */
         switch (event->type)
         {
+#if UI_HEALTH_PROBE_ENABLED
+        case UI_ACTION_HEALTH_PROBE:
+            handle_result = RT_EOK;
+            break;
+#endif
         case UI_ACTION_TOUCH_DIAG_ENABLE:
             {
                 ui_touch_diag_stats_t before;
@@ -1228,9 +1476,16 @@ static rt_err_t ui_runtime_handle_event(const ui_event_t *event)
                 ui_touch_diag_stats_t touch_stats;
 
                 handle_result = ui_touch_diag_get_stats(&touch_stats);
-                if (handle_result == RT_EOK && touch_stats.enabled != RT_TRUE)
+                if (handle_result == RT_EOK)
                 {
-                    handle_result = ui_page_handle_event(event);
+                    if (touch_stats.enabled == RT_TRUE)
+                    {
+                        *cancelled = true;
+                    }
+                    else
+                    {
+                        handle_result = ui_page_handle_event(event);
+                    }
                 }
                 break;
             }
@@ -1787,6 +2042,10 @@ static rt_bool_t ui_event_is_valid(const ui_event_t *event)
 
     switch (event->type)
     {
+#if UI_HEALTH_PROBE_ENABLED
+    case UI_ACTION_HEALTH_PROBE:
+        return event->source == UI_EVENT_SOURCE_TEST && event->value == 0U;
+#endif
     case UI_ACTION_HOME:
     case UI_ACTION_BACK:
     case UI_ACTION_OPEN_MENU:
@@ -2942,6 +3201,58 @@ static int ui_display_diag(int argc, char **argv)
 
     return RT_EOK;
 }
+
+#if UI_HEALTH_PROBE_ENABLED
+/*
+ * 简介：从 FinSH 投递一次有限延迟的 UI 健康探针。
+ * 输入：argc 和 argv 为 Shell 参数，命令接受 delay 及 800～1000 ms 的十进制延迟。
+ * 返回值：投递成功返回 RT_EOK，参数非法返回 -RT_EINVAL，队列和单槽错误原样返回。
+ * 说明：成功时打印原 ID、起点、预算与释放点，供后续超时和恢复记录对照。
+ */
+static int ui_health_diag(int argc, char **argv)
+{
+    if (argc != 3 || strcmp(argv[1], "delay") != 0)
+    {
+        rt_kprintf("usage: ui_health_diag delay <800..1000 ms>\n");
+        return -RT_EINVAL;
+    }
+
+    uint32_t delay_ms = 0U;
+    for (const char *digit = argv[2]; *digit != '\0'; ++digit)
+    {
+        if (*digit < '0' || *digit > '9' || delay_ms > UI_HEALTH_DELAY_MAX_MS / 10U)
+        {
+            return -RT_EINVAL;
+        }
+        delay_ms = delay_ms * 10U + (uint32_t)(*digit - '0');
+    }
+    if (delay_ms < UI_HEALTH_DELAY_MIN_MS || delay_ms > UI_HEALTH_DELAY_MAX_MS)
+    {
+        return -RT_EINVAL;
+    }
+
+    const uint32_t delay_ticks = (uint32_t)rt_tick_from_millisecond(delay_ms);
+    const ui_event_t event = {
+        .type = UI_ACTION_HEALTH_PROBE, .source = UI_EVENT_SOURCE_TEST,
+        .tick = rt_tick_get(),
+    };
+    health_work_t accepted;
+    const rt_err_t rc = ui_event_post_internal(&event, delay_ticks, &accepted);
+    if (rc == RT_EOK)
+    {
+        rt_kprintf("[UI][HEALTH_PROBE][ACCEPT] generation=%u id=%u start=%u budget=%u release=%u\n",
+                   (unsigned int)accepted.key.generation, (unsigned int)accepted.key.id,
+                   (unsigned int)accepted.started_tick, (unsigned int)accepted.budget_ticks,
+                   (unsigned int)(accepted.started_tick + delay_ticks));
+    }
+    else
+    {
+        rt_kprintf("[UI][HEALTH_PROBE][REJECT] rc=%d\n", (int)rc);
+    }
+    return rc;
+}
+MSH_CMD_EXPORT(ui_health_diag, delay one UI health probe);
+#endif
 
 MSH_CMD_EXPORT(ui_display_diag, show UI display status or request panel on off);
 

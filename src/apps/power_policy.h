@@ -140,6 +140,32 @@ typedef struct
     bool resources_released;       // 是否已确认原 UI 请求的资源全部归还。
 } power_policy_record_t;
 
+typedef enum
+{
+    POWER_PHASE_NONE = 0,  // 尚无已记录的阶段结案结果。
+    POWER_PHASE_SUCCEEDED, // 阶段按业务约定完成。
+    POWER_PHASE_CANCELLED, // 阶段被取消，已结束追踪。
+    POWER_PHASE_FAILED     // 阶段以失败结案。
+} power_phase_outcome_t;
+
+typedef struct
+{
+    uint32_t generation;   // 该工作所属的电源转换代际，用于区分不同轮转换。
+    uint32_t ui_id;        // 提交阶段固定为 0，结果阶段使用原 UI 请求 ID。
+    uint32_t started_tick; // App 记录该阶段开始时的单调 tick。
+    uint32_t budget_ticks; // 该阶段允许的最长耗时，单位为 tick。
+} power_phase_work_t;
+
+typedef struct
+{
+    bool pending_valid;         // 为 true 时，pending 保存当前仍在追踪的工作。
+    power_phase_work_t pending; // 当前待办的身份、原始起点和预算。
+
+    power_phase_outcome_t last_outcome; // 最近一次结案的结果。为 NONE 时，下面两项无效。
+    power_phase_work_t last_work;       // 最近一次已结案工作的原始身份、起点和预算。
+    uint32_t last_happened_tick;        // App 确认该阶段结案时的实际 tick。
+} power_phase_progress_t;
+
 // 当前活动事务的上下文，保留提交前后的独立计时起点。
 typedef struct
 {
@@ -165,6 +191,9 @@ typedef struct
 
     power_policy_request_t request; // 当前事务，request.action.command 为 NONE 时无活动事务。
     power_policy_record_t last;     // 最近一笔已收尾事务的记录，供诊断读取。
+
+    power_phase_progress_t submit_progress; // 意图产生到 UI 受理的阶段记录。
+    power_phase_progress_t result_progress; // UI 受理到目标确认或失败收尾的阶段记录。
 } power_policy_t;
 
 bool power_policy_init(power_policy_t *policy, const power_policy_limits_t *limits);

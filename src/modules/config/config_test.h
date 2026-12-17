@@ -9,6 +9,10 @@
 #define WATCH_CONFIG_TEST_RAM_BOOT 0
 #endif
 
+#ifndef WATCH_CONFIG_HEALTH_TEST_ENABLE
+#define WATCH_CONFIG_HEALTH_TEST_ENABLE 0 // 诊断版可一次性省略 RAM 保存的健康终态。
+#endif
+
 #ifndef WATCH_CONFIG_TEST_NOR_SPACE
 #define WATCH_CONFIG_TEST_NOR_SPACE 0
 #endif

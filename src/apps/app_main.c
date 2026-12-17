@@ -10,6 +10,20 @@
 #include "brightness_policy.h"
 #include "ui_display.h"
 
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+#include "health_event_source.h"
+
+typedef struct
+{
+    app_event_t event;     // 原业务消息，保留按键 tick 和载荷语义。
+    health_work_t health;  // 本队列独立的请求身份和时间预算。
+} app_queue_msg_t;
+
+static health_event_source_t g_app_event_health; // App 投递、消费和监测共用的跟踪表。
+#else
+typedef app_event_t app_queue_msg_t;
+#endif
+
 #ifdef BSP_BLE_SIBLES
 #include "ble_service.h"
 #endif
@@ -80,7 +94,7 @@ static void app_motion_check_result(rt_tick_t now);
 // 发布本轮完整的应用层状态，供 UI 和 BLE 按值读取。
 static void app_config_publish(rt_tick_t now);
 // 消费设置编辑事件，并记录配置服务的接纳结果。
-static void app_handle_settings_edit(const app_event_t *event);
+static rt_err_t app_handle_settings_edit(const app_event_t *event);
 
 /* policy 和时间基准仅由 app 线程推进。 */
 static brightness_policy_t g_app_brightness_policy;
@@ -113,6 +127,7 @@ static uint32_t app_brightness_ticks_to_ms(uint64_t ticks); //将 RT-Thread 单�
 #define APP_POWER_POLL_MS       20U
 #define APP_POWER_SUBMIT_MS    200U
 #define APP_POWER_RESULT_MS   1500U
+#define APP_POWER_PHASE_TERMINAL_KEEP_MS 5000U
 #define APP_POWER_PRODUCT_IDLE   1
 
 typedef struct
@@ -171,6 +186,8 @@ static void app_power_begin_gesture_locked(app_power_gesture_t *gesture,rt_tick_
                                           rt_bool_t swallow, power_reason_t wake_reason);
 static rt_bool_t app_power_key1_sample(const button_event_t *event);
 static rt_bool_t app_power_collect_input(power_policy_input_t *input);
+static void app_power_expire_phase_terminal(power_phase_progress_t *phase, uint32_t now,
+                                            uint32_t keep_ticks);
 #endif
 
 /* ------------------------------------------------------------ app ------------------------------------------------------------ */
@@ -204,7 +221,7 @@ rt_err_t app_settings_post_edit(config_edit_action_t action);
 static rt_err_t app_ui_event_handler(ui_runtime_event_t event,ui_failure_stage_t stage,rt_err_t error,void *user_data);//ui层回调
 static rt_err_t app_button_event_handler(const button_event_t *button_event,void *user_data);//应用层按键回调
 static void app_thread_entry(void *parameter);          //g_app_thread线程入口,接收mq
-static void app_handle_event(const app_event_t *event); //接收消息后的处理函数
+static rt_err_t app_handle_event(const app_event_t *event); //接收消息后的处理函数
 static rt_err_t app_indicator_selftest(void);            //RGB自检
 static rt_err_t indicator_selftest(void);                //向队列投递RGB自检
 static rt_err_t app_request_ui_action(ui_action_t action,ui_event_source_t source,rt_uint32_t value ,rt_tick_t key_event_tick);    //构造局部ui_event_t
@@ -253,9 +270,12 @@ rt_err_t app_main_init(void)
 
     /*
      * 1. 先创建队列。
-     * 每条消息大小为sizeof(app_event_t)，最多存放APP_EVENT_QUEUE_DEPTH条消息。
+     * 每条消息大小为sizeof(app_queue_msg_t)，最多存放APP_EVENT_QUEUE_DEPTH条消息。
      */
-    g_event_queue=rt_mq_create("app_evt",sizeof(app_event_t),
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+    health_event_start(&g_app_event_health);
+#endif
+    g_event_queue=rt_mq_create("app_evt",sizeof(app_queue_msg_t),
                                 APP_EVENT_QUEUE_DEPTH,
                                 RT_IPC_FLAG_FIFO);
     if(g_event_queue==RT_NULL)
@@ -638,11 +658,16 @@ static rt_err_t app_ui_event_handler(ui_runtime_event_t event,ui_failure_stage_t
 }
 
 
-//消息队列投递
+/*
+ * 简介：以非阻塞方式向 App 队列投递一条消息。
+ * 输入：event 为调用者提供的非空业务事件，投递时按值复制。
+ * 返回值：队列接纳返回 RT_EOK，参数非法或队列拒绝时返回对应错误。
+ * 说明：健康凭据随消息复制。队列接纳只说明投递成功，本地处理结果由消费者结算。
+ */
 rt_err_t app_event_post(const app_event_t *event)
 {
     rt_err_t result;
-    app_event_t event_copy;
+    app_queue_msg_t message;
 
     /* 防止调用者传入空指针 */
     if(event==RT_NULL)
@@ -671,7 +696,19 @@ rt_err_t app_event_post(const app_event_t *event)
      * rt_mq_send()不等待空闲空间。
      * 队列已满时立即返回错误，适合按键回调或定时器回调。
      */
-    event_copy=*event;
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+    uint32_t budget_ms = HEALTH_EVENT_BUDGET_MS;
+    if (event->type == APP_EVENT_INDICATOR_SELF_TEST)
+    {
+        /* RGB 自检遍历各状态，每段有 100 ms 的既有等待。 */
+        budget_ms += (INDICATOR_STATE_COUNT - INDICATOR_STATE_BOOTING) * 100U;
+    }
+    message.event = *event;
+    message.health = health_event_reserve(&g_app_event_health,
+                        (uint32_t)rt_tick_from_millisecond(budget_ms));
+#else
+    message = *event;
+#endif
 
     /*
      * 重要：正常业务发送必须保持非阻塞。
@@ -679,9 +716,13 @@ rt_err_t app_event_post(const app_event_t *event)
      */
     result =rt_mq_send(
         g_event_queue,
-        &event_copy,
-        sizeof(app_event_t)
+        &message,
+        sizeof(message)
     );
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+    /* 消费者可能已经取件，按原身份确认发送结果，避免重建已结束的待办。 */
+    health_event_post_result(&g_app_event_health, &message.health, result);
+#endif
     if(result != RT_EOK)
     {
         app_record_post_drop();
@@ -723,10 +764,15 @@ rt_err_t app_settings_post_edit(config_edit_action_t action)
 #endif
 }
 
-//g_app_thread线程入口,接收mq
+/*
+ * 简介：运行 App 轮询与队列消费循环。
+ * 输入：parameter 未使用。
+ * 返回值：无。
+ * 说明：按原周期推进配置、亮度和电源。事件取件后保留原 ID，处理结束再写健康终态。
+ */
 static void app_thread_entry(void *parameter)
 {
-    app_event_t event;
+    app_queue_msg_t message;
     rt_err_t result;
 
 #ifdef WATCH_APP_CONFIG_ENABLED
@@ -795,19 +841,33 @@ static void app_thread_entry(void *parameter)
 
 #endif
         /* code */
-        result = rt_mq_recv(g_event_queue, &event, sizeof(event), wait_ticks);
+        result = rt_mq_recv(g_event_queue, &message, sizeof(message), wait_ticks);
 
         if(result==RT_EOK)
         {
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+            const app_event_t *event = &message.event;
+            health_event_claim(&g_app_event_health, &message.health);
+#else
+            const app_event_t *event = &message;
+#endif
             app_record_consumed();
             rt_kprintf("[APP][EVENT] seq=%u type=%d source=%d "
            "tick=%u value=%u\n",
            (unsigned int)g_consume_count,
-           (int)event.type,
-           (int)event.source,
-           (unsigned int)event.tick,
-           (unsigned int)event.value);
-            app_handle_event(&event);
+           (int)event->type,
+           (int)event->source,
+           (unsigned int)event->tick,
+           (unsigned int)event->value);
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+            /* 出队只代表消费开始，处理返回码才用于本地终态。 */
+            const rt_err_t rc = app_handle_event(event);
+            health_event_finish(&g_app_event_health, &message.health,
+                                rc == RT_EOK ? HEALTH_TERMINAL_SUCCESS : HEALTH_TERMINAL_FAILED,
+                                (uint32_t)rt_tick_get());
+#else
+            (void)app_handle_event(event);
+#endif
         }
         else if (result != -RT_ETIMEOUT)
         {
@@ -955,16 +1015,21 @@ app_power_input_gate_t app_power_input_gate_get(void)
 }
 
 
-//接收消息后的处理函数
-static void app_handle_event(const app_event_t *event)
+/*
+ * 简介：执行一条已从 App 队列取出的本地业务事件。
+ * 输入：event 为消费者当前持有的事件，只在调用期间借用。
+ * 返回值：本地执行或转交成功返回 RT_EOK，验证失败或下游拒绝时返回对应错误。
+ * 说明：以本线程职责范围结案。转给 UI 或配置服务后，由对应模块确认后续结果。
+ */
+static rt_err_t app_handle_event(const app_event_t *event)
 {
 
     indicator_state_t new_state;
     rt_err_t set_state_result;
-    rt_err_t ui_result;
+    rt_err_t rc = RT_EOK;
     if(event==RT_NULL)
     {
-        return;
+        return -RT_EINVAL;
     }
 
     switch (event->type)
@@ -979,10 +1044,10 @@ static void app_handle_event(const app_event_t *event)
                 */
                 rt_kprintf("[APP][KEY1] OPEN_MENU short press\n");
                 //进行ui动作
-                ui_result=app_request_ui_action(UI_ACTION_OPEN_MENU,UI_EVENT_SOURCE_KEY,0U,event->tick);
-                if(ui_result!=RT_EOK)
+                rc=app_request_ui_action(UI_ACTION_OPEN_MENU,UI_EVENT_SOURCE_KEY,0U,event->tick);
+                if(rc!=RT_EOK)
                 {
-                    rt_kprintf("[APP][KEY1][WARN] ui action failed:%d\n",(int)ui_result);
+                    rt_kprintf("[APP][KEY1][WARN] ui action failed:%d\n",(int)rc);
                 }
                 break;
             }
@@ -1005,11 +1070,13 @@ static void app_handle_event(const app_event_t *event)
                     }
                     else
                     {
+                        rc = set_state_result;
                         rt_kprintf("[APP][KEY2][WARN] indicator_set_state failed:%d goal:%d\n",set_state_result,new_state);
                     }
                 }
                 else
                 {
+                    rc = -RT_ENOSYS;
                     rt_kprintf("[APP][INDICATOR][WARN] device unavailable\n");
                 }
 
@@ -1025,6 +1092,7 @@ static void app_handle_event(const app_event_t *event)
                     "[APP][KEY][WARN] "
                     "short event has invalid source: %d\n",
                     (int)event->source);
+                rc = -RT_EINVAL;
             }
 
             break;
@@ -1032,10 +1100,10 @@ static void app_handle_event(const app_event_t *event)
             if(event->source==APP_EVENT_SOURCE_KEY1)
             {
                 rt_kprintf("[APP][KEY1] long press -> UI BACK\n");
-                ui_result=app_request_ui_action(UI_ACTION_BACK,UI_EVENT_SOURCE_KEY,0U,event->tick);
-                if(ui_result!=RT_EOK)
+                rc=app_request_ui_action(UI_ACTION_BACK,UI_EVENT_SOURCE_KEY,0U,event->tick);
+                if(rc!=RT_EOK)
                 {
-                    rt_kprintf("[APP][KEY1][WARN] ui action failed:%d\n",ui_result);
+                    rt_kprintf("[APP][KEY1][WARN] ui action failed:%d\n",rc);
                 }
                 break;
             }
@@ -1050,12 +1118,18 @@ static void app_handle_event(const app_event_t *event)
                     }
                     else
                     {
+                        rc = set_state_result;
                         rt_kprintf("[APP][KEY2][WARN] indicator_set_state failed:%d goal:%d\n",set_state_result,INDICATOR_STATE_OFF);
 
                     }
                 }
+                else
+                {
+                    rc = -RT_ENOSYS;
+                }
                 break;
             }
+            rc = -RT_EINVAL;
             break;
         case APP_EVENT_DIAG_REQUEST:
             rt_kprintf("[APP][DIAG] posted=%u dropped=%u\n",
@@ -1063,7 +1137,7 @@ static void app_handle_event(const app_event_t *event)
                     g_event_drop_count);
             break;
         case APP_EVENT_INDICATOR_SELF_TEST:
-            app_indicator_selftest();
+            rc = app_indicator_selftest();
             break;
         case APP_EVENT_UI_READY:
             /*
@@ -1083,6 +1157,7 @@ static void app_handle_event(const app_event_t *event)
                 }
                 else
                 {
+                    rc = set_state_result;
                     rt_kprintf("[APP][UI][WARN] indicator_set_state failed:%d goal:%d\n",set_state_result,INDICATOR_STATE_READY);
                 }
            }
@@ -1108,14 +1183,15 @@ static void app_handle_event(const app_event_t *event)
             }
             else
             {
-                 rt_kprintf("[APP][UI][WARN] indicator_set_state failed:%d goal:%d\n",set_state_result,INDICATOR_STATE_DEGRADED);
+                 rc = set_state_result;
+                    rt_kprintf("[APP][UI][WARN] indicator_set_state failed:%d goal:%d\n",set_state_result,INDICATOR_STATE_DEGRADED);
 
             }
            }
             break;
 #ifdef WATCH_APP_CONFIG_ENABLED
         case APP_EVENT_SETTINGS_EDIT:
-            app_handle_settings_edit(event);
+            rc = app_handle_settings_edit(event);
             break;
 #endif
 
@@ -1129,6 +1205,7 @@ static void app_handle_event(const app_event_t *event)
             }
             else
             {
+                rc = -RT_EINVAL;
                 rt_kprintf("[APP][POWER] invalid manual event\n");
             }
             break;
@@ -1138,10 +1215,27 @@ static void app_handle_event(const app_event_t *event)
             /* DOWN和UP现阶段可以只记录，不产生业务动作 */
             break;
     }
-
-
-
+    return rc;
 }
+
+#ifdef WATCH_EVENT_HEALTH_ENABLED
+/*
+ * 简介：为健康监测复制 App 请求进展。
+ * 输入：tracked 为可空的待对账身份，out 和 stats 为非空输出。
+ * 返回值：返回公共事件来源的读取结果。
+ * 说明：App 尚未初始化时发布 STARTING；就绪后读取待办及原 ID 终态。
+ */
+rt_err_t app_event_health_read(const health_key_t *tracked, health_observation_t *out,
+                               health_event_stats_t *stats)
+{
+    const rt_base_t level = rt_hw_interrupt_disable();
+    const bool ready = g_app_initialized == RT_TRUE;
+    rt_hw_interrupt_enable(level);
+    return health_event_read(&g_app_event_health,
+                             ready ? HEALTH_VIEW_READY : HEALTH_VIEW_STARTING,
+                             tracked, out, stats);
+}
+#endif
 
 //RGB自检
 static rt_err_t app_indicator_selftest(void)
@@ -2409,18 +2503,18 @@ finish:
 /*
  * 简介：消费设置编辑事件，并记录配置服务是否接纳。
  * 输入：event 为 app 正在消费的事件，处理器只在调用期间借用。
- * 返回值：无。结果写入 app 线程持有的工作快照。
+ * 返回值：配置服务接纳返回 RT_EOK，事件非法或提交失败返回对应错误。
  * 说明：先检查原始动作编号，再转为枚举。由下一轮 app_config_step()
  *       更新配置目标和业务状态后统一发布快照。
  */
-static void app_handle_settings_edit(const app_event_t *event)
+static rt_err_t app_handle_settings_edit(const app_event_t *event)
 {
     app_config_snapshot_t *view = &g_app_cfg.view;
     rt_err_t rc = -RT_EINVAL;
 
     if (event == RT_NULL || event->type != APP_EVENT_SETTINGS_EDIT)
     {
-        return;
+        return -RT_EINVAL;
     }
 
     // 每消费一条编辑事件，最终计入 accepted 或 rejected。
@@ -2449,6 +2543,7 @@ static void app_handle_settings_edit(const app_event_t *event)
     }
 
     // 工作快照随下一轮配置协调统一发布。
+    return rc;
 }
 
 /*
@@ -3017,6 +3112,18 @@ static void app_power_step(rt_tick_t now, power_command_t manual)
 
     /* 提交拒绝可能当轮进入 DEGRADED。按最终策略状态发布唤醒资格。 */
     app_power_sync_closed_gate();
+    const rt_tick_t publish_tick = rt_tick_get();
+    const uint32_t keep_ticks =
+        (uint32_t)rt_tick_from_millisecond(APP_POWER_PHASE_TERMINAL_KEEP_MS);
+
+    /*
+     * 本轮 UI 回执可能晚于 app_power_step() 的入参 now，
+     * 因此用回执登记完成后取得的 tick 计算保留年龄。
+     */
+    app_power_expire_phase_terminal(&g_power_policy.submit_progress,
+                                    (uint32_t)publish_tick, keep_ticks);
+    app_power_expire_phase_terminal(&g_power_policy.result_progress,
+                                    (uint32_t)publish_tick, keep_ticks);
 
     /* 提交回执登记后再复制策略状态，首份在途快照即可带上新 UI ID。 */
     const app_power_snapshot_t next = {
@@ -3033,6 +3140,8 @@ static void app_power_step(rt_tick_t now, power_command_t manual)
         .ui_snapshot_rc = ui_rc,
         .last_submit_rc = g_power_last_submit_rc,
         .published_tick = rt_tick_get(),
+        .submit_progress = g_power_policy.submit_progress,
+        .result_progress = g_power_policy.result_progress,
     };
 
     /* 输入读取、策略计算和提交都在临界区外。这里仅发布完整副本。 */
@@ -3042,6 +3151,25 @@ static void app_power_step(rt_tick_t now, power_command_t manual)
     rt_hw_interrupt_enable(level);
 }
 
+static void app_power_expire_phase_terminal(power_phase_progress_t *phase,
+                                            uint32_t now,
+                                            uint32_t keep_ticks)
+{
+    if (phase->last_outcome == POWER_PHASE_NONE)
+    {
+        return;
+    }
+
+    /* 用原结案时点算保留年龄，支持 uint32_t tick 回绕。 */
+    const uint32_t age = (uint32_t)(now - phase->last_happened_tick);
+    if (age >= keep_ticks)
+    {
+        /* 只撤下已结案记录。同一阶段可能已经有另一笔 pending。 */
+        phase->last_outcome = POWER_PHASE_NONE;
+        phase->last_work = (power_phase_work_t){0};
+        phase->last_happened_tick = 0U;
+    }
+}
 
 /*
  * 检查当前是否仍有被隔离的 KEY1、触摸按压或待读完的触摸缓存。

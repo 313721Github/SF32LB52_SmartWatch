@@ -1,10 +1,12 @@
 #include "config_service.h"
+#include "config_service_health.h"
 #include "lfs.h"
 #include "config_codec.h"
 #include "config_select.h"
 #include "ptab.h"
 #include "config_ram_bd.h"
 #include <rthw.h>
+#include <string.h>
 
 #define CFG_WORK_STACK_SIZE    4096u        // 配置 worker 的线程栈大小，单位字节
 #define CFG_WORK_PRIORITY        22u        // 配置 worker 的 RT-Thread 线程优先级
@@ -15,6 +17,16 @@
 #define CFG_WORK_SLICE_TICKS 10u            // 配置 worker 的调度时间片，单位 tick
 #define CFG_EDIT_BRIGHTNESS_STEP_PCT  5     // 每次编辑增减的亮度百分点
 
+#define CFG_HEALTH_SERVICE_EPOCH 1U // 本次上电唯一一次成功启动的配置服务。
+#define CFG_HEALTH_PICK_MS    3200  // 原 3000 ms 合并上限加 200 ms 观察余量。
+#define CFG_HEALTH_COMMIT_MS  1000  // 从取件到终态发布的候选预算。
+#define CFG_HEALTH_HISTORY       8U // 每阶段保留的原 ID 终态数量。
+#define CFG_HEALTH_HISTORY_MS 5000  // 未追踪的近期终态展示期限。
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_HEALTH_TEST_ENABLE
+#define CFG_HEALTH_ARM_MS       5000   // 一次性布防的有效期。
+#define CFG_HEALTH_DIAG_HOLD_MS  500   // 仅选中 RAM 作业的观察窗口。
+#endif
+
 // worker 从待保存状态中复制出的一次提交任务。
 // 任务取出后，本次提交始终使用这份副本。期间收到的新目标留待后续处理。
 typedef struct
@@ -24,7 +36,12 @@ typedef struct
     uint32_t sequence;        // 写入文件的磁盘序号，回绕到 0 仍有效
     config_slot_id_t target;  // 本次提交选中的非活动副本，取 A 或 B
     bool is_migration;
+    bool health_tracked;      // 通过普通取件流程领取的作业才结算该批健康记录。
+    health_key_t health_key;  // 与取件阶段相同的原批次身份。
 
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_HEALTH_TEST_ENABLE
+    bool omit_health_terminal; // 仅这笔 RAM 诊断保存可省略成功健康终态。
+#endif
 #if WATCH_CONFIG_TEST_ENABLE
     config_test_case_t test_case;  // 随作业领取的用例，NONE 表示普通保存
     uint32_t test_id;              // Shell 受理时分配的测试 ID
@@ -59,6 +76,40 @@ typedef struct
 } config_service_context_t;
 
 static config_service_context_t g_cfg_ctx;
+
+typedef struct
+{
+    bool active_valid;        // 活动凭据有效，ID 可回绕到 0。
+    health_work_t active;     // 原身份、起点和预算。
+    uint32_t target_generation; // 当前目标或取件后冻结的实际目标代际。
+    config_health_terminal_t history[CFG_HEALTH_HISTORY];
+    unsigned int next;       // 终态环下一写入位置。
+    unsigned int count;      // 当前保留记录数。
+    uint32_t overwrites;     // 已覆盖的终态记录数。
+} cfg_health_stage_t;
+
+/* 健康证据由配置锁保护。重挂载不清除本次上电的历史。 */
+static struct
+{
+    cfg_health_stage_t pick;
+    cfg_health_stage_t commit;
+    bool initial_load_done; // 区分首次加载和已经就绪后的显式重挂载。
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_HEALTH_TEST_ENABLE
+    bool omit_armed;
+    rt_tick_t armed_tick;
+    config_health_omit_diag_t omit; // 已省略的健康终态审计证据。
+#endif
+} g_cfg_health;
+
+static void cfg_health_queue_locked(uint32_t generation, rt_tick_t now);
+static void cfg_health_clear_pending_locked(health_terminal_kind_t kind,
+                                             config_health_end_t cause);
+static void cfg_health_take_locked(config_job_t *job, rt_tick_t now);
+static void cfg_health_finish_locked(const config_job_t *job,
+                                     config_commit_result_t result, rt_tick_t now);
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_HEALTH_TEST_ENABLE
+static void cfg_health_hold_diagnostic_job(const config_job_t *job);
+#endif
 
 //公开函数声明
 rt_err_t config_service_start_ram(void);        //选择 RAM 后端并启动配置 worker
@@ -537,6 +588,11 @@ static void config_worker_fill_job_locked(config_job_t *job)
     job->values = status->desired;
     job->generation = status->desired_generation;
     job->is_migration = status->migration_pending;
+    // 直接构造的旧诊断作业未经过取件，不得结算普通保存的健康 ID。
+    job->health_tracked = false;
+#if WATCH_CONFIG_HEALTH_TEST_ENABLE
+    job->omit_health_terminal = false;
+#endif
     job->test_case = CONFIG_TEST_NONE;
     job->test_id = 0u;
     job->expected_generation = 0u;
@@ -724,8 +780,7 @@ static int config_worker_test_compat(config_test_status_t *test)
         status->desired.brightness_pct = UINT8_C(50);
         ++status->desired_generation;
         status->dirty = true;
-        g_cfg_ctx.pending = true;
-        g_cfg_ctx.pending_since = now;
+        cfg_health_queue_locked(status->desired_generation, now);
         g_cfg_ctx.last_change = now;
 
         test->generation = status->desired_generation;
@@ -815,8 +870,7 @@ static int config_worker_prepare_cut(config_test_status_t *test)
     ++status->desired_generation;
     status->dirty = true;
     now = rt_tick_get();
-    g_cfg_ctx.pending = true;
-    g_cfg_ctx.pending_since = now;
+    cfg_health_queue_locked(status->desired_generation, now);
     g_cfg_ctx.last_change = now;
     test->generation = status->desired_generation;
     test->awaiting_commit = true;
@@ -965,7 +1019,7 @@ static bool config_worker_process_test(void)
             {
                 // 试件可能已改写，或加载已经登记迁移。冻结剩余自动保存。
                 g_cfg_ctx.status.phase = CONFIG_SERVICE_FAULT;
-                g_cfg_ctx.pending = false;
+                cfg_health_clear_pending_locked(HEALTH_TERMINAL_FAILED, CONFIG_HEALTH_END_SERVICE_FAULT);
             }
         }
 
@@ -980,7 +1034,7 @@ static bool config_worker_process_test(void)
         {
             // 保留已保存值和错误报告，冻结后续普通保存。
             g_cfg_ctx.status.phase = CONFIG_SERVICE_FAULT;
-            g_cfg_ctx.pending = false;
+            cfg_health_clear_pending_locked(HEALTH_TERMINAL_FAILED, CONFIG_HEALTH_END_SERVICE_FAULT);
         }
 
         test_status.done = !test_status.awaiting_commit;
@@ -1271,7 +1325,7 @@ static void config_worker_run_compat_commit(config_backend_t backend,
     if (!same_test || test.rc != 0)
     {
         g_cfg_ctx.status.phase = CONFIG_SERVICE_FAULT;
-        g_cfg_ctx.pending = false;
+        cfg_health_clear_pending_locked(HEALTH_TERMINAL_FAILED, CONFIG_HEALTH_END_SERVICE_FAULT);
     }
 
     (void)rt_mutex_release(&g_cfg_lock);
@@ -1396,6 +1450,7 @@ static rt_err_t config_service_start(config_backend_t backend,config_test_case_t
 
     // 先填好 worker 启动时要读取的状态。其余字段清零，
     // 表示还没有已确认的保存记录、提交结果或待处理请求。
+    memset(&g_cfg_health, 0, sizeof(g_cfg_health));
     g_cfg_ctx = (config_service_context_t)
     {
         .startup_test = startup_test,
@@ -1620,6 +1675,7 @@ static void config_worker_load(config_backend_t backend, bool reload, bool after
 
     config_schedule_migration_locked(&loaded, rt_tick_get());
     g_cfg_ctx.status = loaded;
+    g_cfg_health.initial_load_done = true;
     rt_mutex_release(&g_cfg_lock);
 }
 
@@ -1733,6 +1789,8 @@ static bool config_worker_take_job(config_job_t *job, rt_tick_t *wait_ticks)
     }
 #endif
 
+    // 取件成功和提交起点在同一锁内发布，沿用原批次 ID。
+    cfg_health_take_locked(job, now);
     rt_mutex_release(&g_cfg_lock);
     return true;
 }
@@ -1782,8 +1840,8 @@ static void config_worker_finish(const config_job_t *job, config_commit_result_t
 
         if (!status->dirty)
         {
-            // 最新目标已经有合法副本。即使期间登记过新代际，也可合并这批待办。
-            g_cfg_ctx.pending = false;
+            // 最新目标已由本次提交满足，按下一批的原 ID 记录取消。
+            cfg_health_clear_pending_locked(HEALTH_TERMINAL_CANCELLED, CONFIG_HEALTH_END_SAVED_MATCH);
         }
         // 仍有差异时，保留下一批的 pending、pending_since 和 last_change。
     }
@@ -1797,10 +1855,12 @@ static void config_worker_finish(const config_job_t *job, config_commit_result_t
         {
             // 冻结后续自动保存。首错和关闭错误已记录在 last_commit。
             status->phase = CONFIG_SERVICE_FAULT;
-            g_cfg_ctx.pending = false;
+            cfg_health_clear_pending_locked(HEALTH_TERMINAL_FAILED, CONFIG_HEALTH_END_SERVICE_FAULT);
         }
     }
 
+    // 与真实 last_commit、saved_generation 同一次发布。诊断不改变它们。
+    cfg_health_finish_locked(job, result, rt_tick_get());
     rt_mutex_release(&g_cfg_lock);
 }
 
@@ -2045,7 +2105,7 @@ static rt_err_t config_service_submit_impl(const config_values_t *values,
             config_save_count_inc(&g_cfg_ctx.save_stats.pending_cancelled);
         }
 
-        g_cfg_ctx.pending = false;
+        cfg_health_clear_pending_locked(HEALTH_TERMINAL_CANCELLED, CONFIG_HEALTH_END_SAVED_MATCH);
         status->dirty = false;
     }
     else
@@ -2056,11 +2116,7 @@ static rt_err_t config_service_submit_impl(const config_values_t *values,
          * 提交正在进行时，即使目标回到旧 saved，也要登记下一批。
          * 本次提交结束后，worker 会用新的 saved 再判断是否需要写。
          */
-        if (!g_cfg_ctx.pending)
-        {
-            g_cfg_ctx.pending = true;
-            g_cfg_ctx.pending_since = now;
-        }
+        cfg_health_queue_locked(accepted_generation, now);
 
         // 真正登记变更才刷新静默期，批次起点继续沿用。
         g_cfg_ctx.last_change = now;
@@ -2211,7 +2267,8 @@ static void config_worker_entry(void *parameter)
                         {
                             status->desired = status->saved;
                             status->dirty = false;
-                            g_cfg_ctx.pending = false;
+                            cfg_health_clear_pending_locked(HEALTH_TERMINAL_FAILED,
+                                                            CONFIG_HEALTH_END_SERVICE_FAULT);
                         }
 
                         test->rc = rc;
@@ -2234,6 +2291,9 @@ static void config_worker_entry(void *parameter)
             }
 #endif
 
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_HEALTH_TEST_ENABLE
+            cfg_health_hold_diagnostic_job(&job);
+#endif
             // take_job() 已释放共享锁。用固定的 job 副本写非活动文件，
             // 文件层负责依次完成写入、同步、关闭和重新打开核验。
             result = config_store_commit(job.target, &job.values, job.sequence);
@@ -2273,7 +2333,315 @@ static void config_schedule_migration_locked(config_service_status_t *loaded, rt
     loaded->migration_pending = true;
     loaded->dirty = true;
 
-    g_cfg_ctx.pending = true;
-    g_cfg_ctx.pending_since = now;
+    cfg_health_queue_locked(loaded->desired_generation, now);
     g_cfg_ctx.last_change = now;
 }
+
+/*
+ * 简介：比较两个配置健康凭据是否指向同一批次。
+ * 输入：a、b 为按值传入的生命周期和首个受理代际。
+ * 返回值：两个字段均相同返回 true，否则返回 false。
+ * 说明：回绕后的 ID 0 仍有效，活动状态由独立有效位表示。
+ */
+static bool cfg_health_same_key(health_key_t a, health_key_t b)
+{
+    return a.generation == b.generation && a.id == b.id;
+}
+
+/*
+ * 简介：建立保存待办，冻结批次身份和首次等待时刻。
+ * 输入：generation 为最新被接纳的目标代际，now 为记录时的单调 tick。
+ * 返回值：无。
+ * 说明：调用者持有配置锁。合并只更新目标代际，首次起点和 ID 持续有效。
+ */
+static void cfg_health_queue_locked(uint32_t generation, rt_tick_t now)
+{
+    cfg_health_stage_t *pick = &g_cfg_health.pick;
+    if (!g_cfg_ctx.pending)
+    {
+        g_cfg_ctx.pending = true;
+        g_cfg_ctx.pending_since = now;
+        pick->active_valid = true;
+        pick->active = (health_work_t){
+            .key = {.generation = CFG_HEALTH_SERVICE_EPOCH, .id = generation},
+            .started_tick = (uint32_t)now,
+            .budget_ticks = (uint32_t)rt_tick_from_millisecond(CFG_HEALTH_PICK_MS),
+        };
+    }
+    pick->target_generation = generation;
+}
+
+/*
+ * 简介：将一个活动阶段写入终态环并释放活动记录。
+ * 输入：stage 为该阶段，kind 和 cause 为真实结果，now 为终态 tick。
+ * 返回值：无。
+ * 说明：调用者持有配置锁。环满时覆盖最旧证据并累积覆盖计数。
+ */
+static void cfg_health_archive_locked(cfg_health_stage_t *stage, health_terminal_kind_t kind,
+                                      config_health_end_t cause, rt_tick_t now)
+{
+    if (!stage->active_valid)
+    {
+        return;
+    }
+
+    stage->history[stage->next] = (config_health_terminal_t){
+        .terminal = { .kind = kind, .work = stage->active, .happened_tick = (uint32_t)now },
+        .target_generation = stage->target_generation,
+        .cause = cause,
+    };
+    stage->next = (stage->next + 1U) % CFG_HEALTH_HISTORY;
+    if (stage->count < CFG_HEALTH_HISTORY)
+    {
+        ++stage->count;
+    }
+    else
+    {
+        config_save_count_inc(&stage->overwrites);
+    }
+    stage->active_valid = false;
+}
+
+/*
+ * 简介：撤销还未取件的保存，并记录其真实结束原因。
+ * 输入：kind 为取消或失败，cause 对应撤销或服务故障。
+ * 返回值：无。
+ * 说明：调用者持有配置锁。取件成功走独立的阶段交接函数。
+ */
+static void cfg_health_clear_pending_locked(health_terminal_kind_t kind,
+                                             config_health_end_t cause)
+{
+    cfg_health_archive_locked(&g_cfg_health.pick, kind, cause, rt_tick_get());
+    g_cfg_ctx.pending = false;
+}
+
+/*
+ * 简介：结束取件阶段，并使用原批次身份开始提交阶段。
+ * 输入：job 为已冻结实际目标的作业，now 是成功取件时的 tick。
+ * 返回值：无。
+ * 说明：调用者持有配置锁，只有普通取件路径调用。
+ */
+static void cfg_health_take_locked(config_job_t *job, rt_tick_t now)
+{
+    cfg_health_stage_t *pick = &g_cfg_health.pick;
+    cfg_health_stage_t *commit = &g_cfg_health.commit;
+    job->health_tracked = pick->active_valid;
+    if (job->health_tracked)
+    {
+        job->health_key = pick->active.key;
+        pick->target_generation = job->generation;
+        cfg_health_archive_locked(pick, HEALTH_TERMINAL_SUCCESS, CONFIG_HEALTH_END_TAKEN, now);
+        commit->active_valid = true;
+        commit->active = (health_work_t){
+            .key = job->health_key,
+            .started_tick = (uint32_t)now,
+            .budget_ticks = (uint32_t)rt_tick_from_millisecond(CFG_HEALTH_COMMIT_MS),
+        };
+        commit->target_generation = job->generation;
+    }
+
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_HEALTH_TEST_ENABLE
+    job->omit_health_terminal = false;
+    if (g_cfg_health.omit_armed &&
+        (rt_tick_t)(now - g_cfg_health.armed_tick) >= rt_tick_from_millisecond(CFG_HEALTH_ARM_MS))
+    {
+        g_cfg_health.omit_armed = false;
+    }
+    if (g_cfg_health.omit_armed && job->health_tracked &&
+        g_cfg_ctx.status.backend == CONFIG_BACKEND_RAM && !job->is_migration &&
+        job->test_case == CONFIG_TEST_NONE)
+    {
+        // 在取件时只领取一次。后续保存不会继承这笔作业的标记。
+        job->omit_health_terminal = true;
+        g_cfg_health.omit_armed = false;
+    }
+#endif
+}
+
+/*
+ * 简介：根据真实保存结果结算原提交阶段。
+ * 输入：job 为冻结的原作业，result 为文件提交结果，now 为发布终态的 tick。
+ * 返回值：无。
+ * 说明：调用者持有配置锁。实际失败始终归档，诊断只可省略指定的成功健康终态。
+ */
+static void cfg_health_finish_locked(const config_job_t *job,
+                                     config_commit_result_t result, rt_tick_t now)
+{
+    cfg_health_stage_t *commit = &g_cfg_health.commit;
+    if (!job->health_tracked || !commit->active_valid ||
+        !cfg_health_same_key(commit->active.key, job->health_key))
+    {
+        return;
+    }
+
+    const bool success = result.stage == CONFIG_COMMIT_DONE && result.error == 0;
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_HEALTH_TEST_ENABLE
+    if (success && job->omit_health_terminal && g_cfg_ctx.status.backend == CONFIG_BACKEND_RAM)
+    {
+        config_save_count_inc(&g_cfg_health.omit.hits);
+        g_cfg_health.omit.key = job->health_key;
+        g_cfg_health.omit.target_generation = job->generation;
+        g_cfg_health.omit.finished_tick = (uint32_t)now;
+        // 真实配置状态由调用者照常发布，此处只省去健康终态入环。
+        commit->active_valid = false;
+        return;
+    }
+#endif
+    cfg_health_archive_locked(commit, success ? HEALTH_TERMINAL_SUCCESS : HEALTH_TERMINAL_FAILED,
+                               success ? CONFIG_HEALTH_END_COMMIT_DONE : CONFIG_HEALTH_END_COMMIT_FAILED,
+                               now);
+}
+
+/*
+ * 简介：复制一个阶段的活动待办和可匹配终态。
+ * 输入：stage 为阶段，open 为可空旧身份，now 为取样 tick，
+ *       view 和 diag 为已清零输出。
+ * 返回值：无。
+ * 说明：调用者持有配置锁。追踪旧 ID 时不以另一笔旧终态代替缺失证据。
+ */
+static void cfg_health_project_locked(const cfg_health_stage_t *stage,
+                                      const health_key_t *open, uint32_t now,
+                                      health_observation_t *view,
+                                      config_health_lane_diag_t *diag)
+{
+    view->generation = CFG_HEALTH_SERVICE_EPOCH;
+    view->state = HEALTH_VIEW_READY;
+    if (stage->active_valid)
+    {
+        view->pending_valid = true;
+        view->pending = stage->active;
+        view->mode = HEALTH_MODE_RUNNING;
+        diag->target_generation = stage->target_generation;
+    }
+    else
+    {
+        view->mode = (g_cfg_ctx.status.phase == CONFIG_SERVICE_FAULT ||
+                      g_cfg_ctx.status.phase == CONFIG_SERVICE_NEEDS_INIT)
+                     ? HEALTH_MODE_UPSTREAM_BLOCKED : HEALTH_MODE_IDLE;
+        // 初次加载后，重挂载期间若没有保存事务，仍属于合法空闲。
+        if (!g_cfg_health.initial_load_done && g_cfg_ctx.status.phase == CONFIG_SERVICE_STARTING)
+        {
+            view->state = HEALTH_VIEW_STARTING;
+        }
+    }
+
+    diag->history_overwrites = stage->overwrites;
+    const uint32_t keep = (uint32_t)rt_tick_from_millisecond(CFG_HEALTH_HISTORY_MS);
+    for (unsigned int i = 0U; i < stage->count; ++i)
+    {
+        const unsigned int index = (stage->next + CFG_HEALTH_HISTORY - 1U - i) % CFG_HEALTH_HISTORY;
+        const config_health_terminal_t *record = &stage->history[index];
+        if ((open != RT_NULL && cfg_health_same_key(*open, record->terminal.work.key)) ||
+            (open == RT_NULL && now - record->terminal.happened_tick < keep))
+        {
+            diag->last = *record;
+            view->terminal = record->terminal;
+            break;
+        }
+    }
+}
+
+/*
+ * 简介：用立即取锁复制配置健康观测和真实提交状态。
+ * 输入：pick_open 和 commit_open 为可空的旧身份，out 为非空输出。
+ * 返回值：成功为 RT_EOK，锁忙或参数错误返回对应错误。
+ * 说明：IPC 尚未就绪时报告启动中。锁忙保留 MISSING 默认值，供策略继续追踪旧 ID。
+ */
+rt_err_t config_service_health_read(const health_key_t *pick_open,
+                                    const health_key_t *commit_open,
+                                    config_health_snapshot_t *out)
+{
+    if (out == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+
+    memset(out, 0, sizeof(*out));
+    rt_enter_critical();
+    const bool ipc_ready = g_cfg_ipc_ready;
+    rt_exit_critical();
+    if (!ipc_ready)
+    {
+        out->pick.state = HEALTH_VIEW_STARTING;
+        out->commit.state = HEALTH_VIEW_STARTING;
+        return RT_EOK;
+    }
+
+    const rt_err_t rc = rt_mutex_take(&g_cfg_lock, 0);
+    if (rc != RT_EOK)
+    {
+        return rc == -RT_ETIMEOUT ? -RT_EBUSY : rc;
+    }
+
+    const uint32_t now = (uint32_t)rt_tick_get();
+    cfg_health_project_locked(&g_cfg_health.pick, pick_open, now, &out->pick, &out->pick_diag);
+    cfg_health_project_locked(&g_cfg_health.commit, commit_open, now, &out->commit, &out->commit_diag);
+    out->phase = g_cfg_ctx.status.phase;
+    out->backend = g_cfg_ctx.status.backend;
+    out->desired_generation = g_cfg_ctx.status.desired_generation;
+    out->result_generation = g_cfg_ctx.status.result_generation;
+    out->last_commit = g_cfg_ctx.status.last_commit;
+    out->load_error = g_cfg_ctx.status.load_error;
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_HEALTH_TEST_ENABLE
+    out->omit = g_cfg_health.omit;
+    out->omit.armed = g_cfg_health.omit_armed &&
+        (rt_tick_t)(now - g_cfg_health.armed_tick) < rt_tick_from_millisecond(CFG_HEALTH_ARM_MS);
+#endif
+    return rt_mutex_release(&g_cfg_lock);
+}
+
+#if WATCH_CONFIG_TEST_ENABLE && WATCH_CONFIG_HEALTH_TEST_ENABLE
+/*
+ * 简介：为下一笔普通 RAM 保存布防一次健康终态缺失。
+ * 输入：无。
+ * 返回值：成功为 RT_EOK，后端或作业活动状态不符时为 -RT_EBUSY。
+ * 说明：在配置锁内检查空闲及诊断互斥，布防有效期固定为 5 秒。
+ */
+rt_err_t config_service_health_arm_omit_once(void)
+{
+    rt_enter_critical();
+    const bool ipc_ready = g_cfg_ipc_ready;
+    rt_exit_critical();
+    if (!ipc_ready)
+    {
+        return -RT_EBUSY;
+    }
+
+    const rt_err_t rc = rt_mutex_take(&g_cfg_lock, 0);
+    if (rc != RT_EOK)
+    {
+        return rc == -RT_ETIMEOUT ? -RT_EBUSY : rc;
+    }
+
+    const rt_tick_t now = rt_tick_get();
+    const bool already_armed = g_cfg_health.omit_armed &&
+        (rt_tick_t)(now - g_cfg_health.armed_tick) < rt_tick_from_millisecond(CFG_HEALTH_ARM_MS);
+    rt_err_t result = -RT_EBUSY;
+    if (!already_armed && g_cfg_ctx.status.backend == CONFIG_BACKEND_RAM &&
+        g_cfg_ctx.status.phase == CONFIG_SERVICE_READY && !g_cfg_ctx.pending &&
+        !g_cfg_ctx.status.committing && !g_cfg_ctx.status.init_pending && !g_cfg_ctx.reload_pending &&
+        g_cfg_ctx.startup_test == CONFIG_TEST_NONE && g_cfg_ctx.test_pending == CONFIG_TEST_NONE &&
+        !g_cfg_ctx.test_running)
+    {
+        g_cfg_health.omit_armed = true;
+        g_cfg_health.armed_tick = now;
+        result = RT_EOK;
+    }
+    (void)rt_mutex_release(&g_cfg_lock);
+    return result;
+}
+
+/*
+ * 简介：给已领取诊断标记的 RAM 作业留一个有限观测窗口。
+ * 输入：job 为普通取件流程冻结的作业。
+ * 返回值：无。
+ * 说明：仅 worker 在锁外等待 500 ms，原始提交期限继续计时。
+ */
+static void cfg_health_hold_diagnostic_job(const config_job_t *job)
+{
+    if (job->omit_health_terminal)
+    {
+        rt_thread_mdelay(CFG_HEALTH_DIAG_HOLD_MS);
+    }
+}
+#endif

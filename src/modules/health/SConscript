@@ -1,0 +1,19 @@
+from building import *
+
+cwd = GetCurrentDir()
+
+group = DefineGroup(
+    'watch_health_module',
+    [
+        'health_policy.c',
+        'health_event_source.c',
+        'health_power_source.c',
+        'health_sensor_source.c',
+        'health_motion_source.c',
+        'health_monitor.c',
+    ],
+    depend=[''],
+    CPPPATH=[cwd],
+)
+
+Return('group')

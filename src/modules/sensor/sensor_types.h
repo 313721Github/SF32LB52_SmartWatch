@@ -1,7 +1,8 @@
 #ifndef SENSOR_TYPES_H
 #define SENSOR_TYPES_H
 #include <rtthread.h>
-
+#include <stdbool.h>
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -299,6 +300,27 @@ typedef struct
 
     rt_err_t last_error;      //最近一次器件操作结果
 } sensor_device_status_t;
+
+typedef struct
+{
+    sensor_device_state_t state; // 器件当前状态。
+    bool sample_valid;           // 是否已提交过完整样本。
+    uint32_t sample_seq;         // 最近一份完整样本的提交序号。
+    uint32_t last_success_tick;  // 最近一份完整样本的原始完成 tick。
+
+    bool recovery_valid;         // 当前是否有一轮恢复等待完整样本。
+    uint32_t recovery_id;        // 本器件的恢复轮次身份，结束后保留以便递增。
+    uint32_t retry_due_tick;      // 本轮恢复首次安排的重试时点。
+    bool retry_started;          // 本轮是否已通过重试准入或由显式重探接手。
+    uint32_t retry_started_tick; // 本轮首次实际开始恢复的 tick。
+} sensor_health_device_t;
+
+typedef struct
+{
+    sensor_health_device_t imu; // 惯性传感器进展。
+    sensor_health_device_t mmc; // 磁力计进展。
+    sensor_health_device_t als; // 环境光传感器进展。
+} sensor_health_view_t;
 
 /**
  * @brief 单个器件累计统计

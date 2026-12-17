@@ -23,7 +23,7 @@ static void begin_request(power_policy_t *policy, power_command_t command,      
                           power_reason_t reason, uint32_t now);                 //建立一个新的 OFF 或 ON 意图
 static void record_verdict(power_policy_request_t *request,
                            power_verdict_t verdict, int32_t error);             //记录本笔事务的首次判定
-static void finish_request(power_policy_t *policy);                             //保存最近一笔结果并释放纯策略的活动位置
+static void finish_request(power_policy_t *policy,uint32_t now);                             //保存最近一笔结果并释放纯策略的活动位置
 static void enter_active(power_policy_t *policy, uint32_t now);                 //进入可交互状态，建立新的空闲计时起点
 static void step_unaccepted(power_policy_t *policy,const power_policy_input_t *input,
                             power_policy_output_t *output);                     //推进已生成但尚未受理的转换意图
@@ -32,8 +32,11 @@ static void step_accepted(power_policy_t *policy,
                           power_policy_output_t *output);                       //推进一笔已受理的面板事务及迟到回收
 static void step_idle(power_policy_t *policy, const power_policy_input_t *input,
                       power_policy_output_t *output);                           //在没有活动事务时建立本轮决策
-
-
+static void power_phase_begin(power_phase_progress_t *phase,
+                              power_phase_work_t work);                         //登记一项新的电源阶段义务
+static bool power_phase_close(power_phase_progress_t *phase, uint32_t generation,
+                              uint32_t ui_id, power_phase_outcome_t outcome,
+                              uint32_t now);                                    //用指定身份的证据结算当前阶段
 /* ------------------------------------------------------------ 公开函数 ------------------------------------------------------------ */
 /*
  * 简介：初始化纯策略状态。
@@ -161,6 +164,17 @@ bool power_policy_note_submit(power_policy_t *policy, const power_policy_action_
             // 下一轮用原 ID 和代际跟踪 UI 终态与资源归还。
             request->record.ui_id = ui_id;
             request->accepted_tick = now;
+        // 提交阶段始终以 UI ID 0 结算，受理后的结果阶段使用真实 UI ID。
+            (void)power_phase_close(&policy->submit_progress,
+                                    request->action.generation, 0U,
+                                    POWER_PHASE_SUCCEEDED, now);
+
+            power_phase_begin(&policy->result_progress, (power_phase_work_t){
+                .generation = request->action.generation,
+                .ui_id = request->record.ui_id,
+                .started_tick = request->accepted_tick,
+                .budget_ticks = policy->limits.result_budget_ticks,
+            });
             return true;
 
         case POWER_SUBMIT_BUSY:
@@ -171,7 +185,10 @@ bool power_policy_note_submit(power_policy_t *policy, const power_policy_action_
             // 拒绝是本笔意图的首次判定，保留 UI 返回的实际错误码。
             // UI 未受理，所以可以直接归档并清空活动请求。
             record_verdict(request, POWER_VERDICT_SUBMIT_REJECTED, error);
-            finish_request(policy);
+        (void)power_phase_close(&policy->submit_progress,
+                                    request->action.generation, 0U,
+                                    POWER_PHASE_FAILED, now);
+            finish_request(policy, now);
             policy->state = POWER_STATE_DEGRADED;
             return true;
 
@@ -258,6 +275,14 @@ static void begin_request(power_policy_t *policy, power_command_t command, power
         .record = { .generation = generation },
     };
 
+    power_phase_begin(&policy->submit_progress, (power_phase_work_t)
+    {
+        .generation = generation,
+        .ui_id = 0U,
+        .started_tick = policy->request.intent_tick,
+        .budget_ticks = policy->limits.submit_budget_ticks,
+    });
+
     // 进入转换状态，实际面板状态由后续 UI 观测确认。
     policy->state = command == POWER_COMMAND_OFF ? POWER_STATE_CLOSING : POWER_STATE_WAKING;
 }
@@ -280,18 +305,94 @@ static void record_verdict(power_policy_request_t *request, power_verdict_t verd
 }
 
 /*
+ * 简介：登记一项新的电源阶段义务。
+ * 输入：phase 为非空的策略私有阶段，work 为按值传入的原身份和原期限。
+ * 返回值：无。已有在途义务时保留原记录。
+ * 说明：仅由电源策略推进路径调用。新待办与最近终态可以同时存在。
+ */
+static void power_phase_begin(power_phase_progress_t *phase, power_phase_work_t work)
+{
+    if (phase->pending_valid)
+    {
+        // 已有在途工作，继续沿用它的原身份、起点和预算。
+        return;
+    }
+
+    // 保留 last_*，监测线程可以在同一份快照中看到上一笔终态和新待办。
+    phase->pending = work;
+    phase->pending_valid = true;
+}
+
+/*
+ * 简介：用指定身份的证据结算当前阶段。
+ * 输入：phase 非空，generation 和 ui_id 为原身份，outcome 为有效结案类型，
+ *       now 为 App 确认该事实时的单调 tick。
+ * 返回值：身份匹配且完成结案返回 true，其余返回 false。
+ * 说明：锁外修改策略副本。保存原义务，重复结案保留首次时间。
+ */
+static bool power_phase_close(power_phase_progress_t *phase, uint32_t generation, uint32_t ui_id,
+                              power_phase_outcome_t outcome, uint32_t now)
+{
+    if (!phase->pending_valid ||
+        phase->pending.generation != generation ||
+        phase->pending.ui_id != ui_id)
+    {
+        // 只有代际和 UI ID 都匹配的结案证据才能结束当前待办。
+        return false;
+    }
+
+    if (outcome != POWER_PHASE_SUCCEEDED &&
+        outcome != POWER_PHASE_CANCELLED &&
+        outcome != POWER_PHASE_FAILED)
+    {
+        // NONE 表示没有终态，只有这三种已定义的结果可以结案。
+        return false;
+    }
+
+    // 保存登记时的原始工作，再记录本次结案结果和时间。
+    phase->last_work = phase->pending;
+    phase->last_outcome = outcome;
+    phase->last_happened_tick = now;
+    phase->pending_valid = false;
+    return true;
+}
+
+/*
  * 简介：保存最近一笔结果并释放纯策略的活动位置。
  * 输入：调用者独占的策略上下文。
  * 返回值：无。
  * 说明：未受理的意图可直接收尾。已受理事务必须先确认同一 ID 已归还。
  */
-static void finish_request(power_policy_t *policy)
+static void finish_request(power_policy_t *policy, uint32_t now)
 {
-    // 先归档，保留首次判定、错误码和最终观察到的 UI 结果。
-    policy->last = policy->request.record;
+    const power_policy_record_t *record = &policy->request.record;
+    power_phase_progress_t *phase = &policy->result_progress;
 
-    // 清空活动请求。command 归零后即为 POWER_COMMAND_NONE。
-    policy->request = (power_policy_request_t) {0};
+    if (record->ui_id != 0U &&
+        phase->pending_valid &&
+        phase->pending.generation == record->generation &&
+        phase->pending.ui_id == record->ui_id)
+    {
+        switch (record->verdict)
+        {
+            case POWER_VERDICT_UI_FAILED:
+            case POWER_VERDICT_UI_TIMEOUT:
+            case POWER_VERDICT_COORD_TIMEOUT:
+            case POWER_VERDICT_CONFIRM_MISMATCH:
+                // 原事务已走到允许归档的出口，补记已确认的失败。
+                (void)power_phase_close(phase, record->generation, record->ui_id,
+                                        POWER_PHASE_FAILED, now);
+                break;
+
+            default:
+                // 此出口缺少可用的结案证据。移除原待办，保留 last_* 原样。
+                phase->pending_valid = false;
+                break;
+        }
+    }
+
+    policy->last = *record;
+    policy->request = (power_policy_request_t){0};
 }
 
 /*
@@ -493,6 +594,9 @@ static void step_unaccepted(power_policy_t *policy, const power_policy_input_t *
     if (closing && wake_requested)
     {
         record_verdict(request, POWER_VERDICT_CANCELLED, 0);
+        (void)power_phase_close(&policy->submit_progress,
+                                request->action.generation, 0U,
+                                POWER_PHASE_CANCELLED, input->now);
     }
 
     if (closing && request->action.reason == POWER_REASON_IDLE &&
@@ -503,11 +607,13 @@ static void step_unaccepted(power_policy_t *policy, const power_policy_input_t *
         if (!idle_off_due(policy, input))
         {
             record_verdict(request, POWER_VERDICT_CANCELLED, 0);
-
+            (void)power_phase_close(&policy->submit_progress,
+                                request->action.generation, 0U,
+                                POWER_PHASE_CANCELLED, input->now);
             if (input->manual == POWER_COMMAND_OFF)
             {
                 // 旧自动请求归档，显式手动 OFF 作为一笔新事务提交。
-                finish_request(policy);
+                finish_request(policy, input->now);
                 begin_request(policy, POWER_COMMAND_OFF,
                             POWER_REASON_MANUAL, input->now);
                 output->action = policy->request.action;
@@ -529,13 +635,13 @@ static void step_unaccepted(power_policy_t *policy, const power_policy_input_t *
         if (display->valid && display->panel == POWER_PANEL_ON &&
             display->input_ready)
         {
-            finish_request(policy);
+            finish_request(policy, input->now);
             enter_active(policy, input->now);
         }
         else if (submit_expired)
         {
             // 到原期限仍无法确认可交互，保留 CANCELLED，转入降级。
-            finish_request(policy);
+            finish_request(policy, input->now);
             policy->state = POWER_STATE_DEGRADED;
         }
         return;
@@ -545,7 +651,10 @@ static void step_unaccepted(power_policy_t *policy, const power_policy_input_t *
     {
         // UI 从未受理，错误来源是策略的提交期限，error 留 0。
         record_verdict(request, POWER_VERDICT_SUBMIT_TIMEOUT, 0);
-        finish_request(policy);
+        (void)power_phase_close(&policy->submit_progress,
+                                request->action.generation, 0U,
+                                POWER_PHASE_FAILED, input->now);
+        finish_request(policy, input->now);
 
         if (display->valid && display->panel == POWER_PANEL_ON &&
             display->input_ready && !input->wake_release_pending)
@@ -649,8 +758,39 @@ static void step_accepted(power_policy_t *policy, const power_policy_input_t *in
     {
         record_verdict(request, POWER_VERDICT_CONFIRM_MISMATCH, 0);
     }
+    const bool target_confirmed = matched &&
+                                  ui_success &&
+                                  record->resources_released &&
+                                  (closing ? panel_off : on_ready);
+
+    if (target_confirmed)
+    {
+        // 迟到的成功凭据可以完成回收，阶段结论仍沿用首次失败。
+        const power_phase_outcome_t outcome =
+            (record->verdict == POWER_VERDICT_NONE ||
+             record->verdict == POWER_VERDICT_OK)
+            ? POWER_PHASE_SUCCEEDED
+            : POWER_PHASE_FAILED;
+
+        (void)power_phase_close(&policy->result_progress,
+                                request->action.generation,
+                                record->ui_id, outcome, input->now);
+    }
+
     const bool ui_failed = record->ui_terminal == POWER_UI_FAILED ||
                         record->ui_terminal == POWER_UI_TIMED_OUT;
+    if (ui_failed && record->resources_released)
+    {
+        /*
+         * 失败终态与资源归还都已按原事务身份确认。
+         * 结果阶段在两项凭据齐备的本轮结算，手势隔离由下方流程继续处理。
+         */
+        (void)power_phase_close(&policy->result_progress,
+                                request->action.generation,
+                                record->ui_id,
+                                POWER_PHASE_FAILED,
+                                input->now);
+    }
 
     if (closing && ui_failed && !panel_on && !panel_off)
     {
@@ -681,7 +821,7 @@ static void step_accepted(power_policy_t *policy, const power_policy_input_t *in
         }
 
         // 归档首次判定和实际 UI 终态，随后按可信观测恢复。
-        finish_request(policy);
+        finish_request(policy, input->now);
 
         if (interactive)
         {
@@ -712,7 +852,7 @@ static void step_accepted(power_policy_t *policy, const power_policy_input_t *in
             // 期限内已确认失败，仍须等待原 UI 资源归还。
             if (record->resources_released)
             {
-                finish_request(policy);
+                finish_request(policy, input->now);
                 policy->pending_wake = POWER_REASON_NONE;
                 policy->state = panel_off ? POWER_STATE_SCREEN_OFF
                                           : POWER_STATE_DEGRADED;
@@ -736,13 +876,13 @@ static void step_accepted(power_policy_t *policy, const power_policy_input_t *in
         if (interactive)
         {
             record_verdict(request, POWER_VERDICT_OK, 0);
-            finish_request(policy);
+            finish_request(policy, input->now);
             enter_active(policy, input->now);
         }
         else
         {
             record_verdict(request, POWER_VERDICT_CONFIRM_MISMATCH, 0);
-            finish_request(policy);
+            finish_request(policy, input->now);
             policy->pending_wake = POWER_REASON_NONE;
             policy->state = POWER_STATE_DEGRADED;
         }
@@ -770,7 +910,7 @@ static void step_accepted(power_policy_t *policy, const power_policy_input_t *in
             policy->pending_wake = POWER_REASON_NONE;
         }
 
-        finish_request(policy);
+        finish_request(policy, input->now);
         policy->state = POWER_STATE_SCREEN_OFF;
         return;
     }
@@ -778,7 +918,7 @@ static void step_accepted(power_policy_t *policy, const power_policy_input_t *in
     if (interactive)
     {
         // 包含正常 ON，以及 OFF 失败后确认安全回退到可交互亮屏。
-        finish_request(policy);
+        finish_request(policy, input->now);
         enter_active(policy, input->now);
         return;
     }
@@ -787,7 +927,7 @@ static void step_accepted(power_policy_t *policy, const power_policy_input_t *in
     // 若面板已亮但手势还按着，继续等真实释放，防止首笔手势穿透。
     if (expired && !(panel_on && input->wake_release_pending))
     {
-        finish_request(policy);
+        finish_request(policy, input->now);
         policy->state = POWER_STATE_DEGRADED;
     }
 }

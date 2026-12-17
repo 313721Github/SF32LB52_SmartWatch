@@ -252,6 +252,13 @@ typedef struct
     uint64_t produced;
     uint64_t disabled_skipped;       // 已停止或接纳门关闭，未入样本队列
     uint64_t enqueue_ok;
+    motion_service_state_t published_run_state; // 与消费统计同一份发布的运行状态。
+    uint32_t published_run_generation;         // 与消费统计同一份发布的运行代际。
+    uint32_t admitted_generation;              // 接纳门当前对应的运行代际。
+    bool admission_open;         // 当前是否允许生产侧投递样本。
+    uint32_t admission_open_tick; // 本代际打开接纳门的 tick，门开启时有效。
+    bool first_enqueue_valid;     // 本代际是否已有样本成功入队。
+    uint32_t first_enqueue_tick;  // 本代际首个成功入队帧的 enqueue_tick。
     uint64_t enqueue_reject_full;
     uint64_t enqueue_reject_other;
     uint64_t invalid_submit_calls;
@@ -306,6 +313,9 @@ typedef struct
 
     uint32_t worker_progress_tick;
     uint32_t effective_progress_tick; // 最近完成一份有效算法输入的时刻
+    bool effective_progress_valid; // 是否已有一份有效消费记录。
+    uint32_t effective_generation; // 最近一次有效消费所属的运行代际。
+    uint32_t effective_sample_seq; // 最近一次有效消费对应的 IMU 提交序号。
 } motion_service_stats_t;
 
 /* 异步业务停启与有限诊断控制；不开放运行时修改冻结算法参数。 */

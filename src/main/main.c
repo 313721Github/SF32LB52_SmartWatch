@@ -1,7 +1,9 @@
 #include "rtthread.h"
 #include "system_diag.h"
 #include "app_main.h"
-
+#ifdef WATCH_HEALTH_MONITOR_ENABLED
+#include "health_monitor.h"
+#endif
 
 /**
   * @brief  Main program
@@ -37,6 +39,16 @@ int main(void)
     {
         rt_kprintf("[BOOT][02][OK] application initialized\n");
     }
+
+#ifdef WATCH_HEALTH_MONITOR_ENABLED
+    // 主应用已启动。健康监测启动失败时记录原因，主应用继续运行。
+    const rt_err_t health_rc = health_monitor_start();
+    if (health_rc != RT_EOK)
+    {
+        rt_kprintf("[BOOT][HEALTH][WARN] monitor start failed: %d\n",
+                   (int)health_rc);
+    }
+#endif
 
     /* 5. 启动成功后打印ready并返回0 */
     rt_kprintf("[BOOT][03][INFO] application ready\n");

@@ -5,6 +5,13 @@ cwd = GetCurrentDir()
 src = Glob('*.c')       # 扫描当前文件夹下所有的 .c 文件
 inc = [cwd]             # 把当前文件夹加入头文件搜索路径
 
+ui_defines = []
+health_inc = []
+if GetBoardName() == 'sf32lb52-lchspi-ulp_hcpu':
+    ui_defines.append('WATCH_EVENT_HEALTH_ENABLED')
+    health_inc.append(os.path.normpath(os.path.join(cwd, '..', 'modules', 'health')))
+
 # 向上一级汇报自己的工作成果
-group = DefineGroup('app_submodule', src, depend = [''], CPPPATH = inc)
+group = DefineGroup('app_submodule', src, depend = [''], CPPPATH = inc,
+                    LOCAL_CPPDEFINES=ui_defines, LOCAL_CPPPATH=health_inc)
 Return('group')

@@ -61,7 +61,10 @@ typedef struct
     bool accepting_samples; // 当前是否允许生产侧投递样本
     bool faulted;           // 服务是否已进入故障状态
 
-    uint32_t admitted_generation; // 接纳门允许投递的运行代际
+    uint32_t admission_open_tick; // 本代际打开接纳门的 tick，0 也可为有效时点。
+    uint32_t admitted_generation; // 接纳门允许投递的运行代际。
+    bool first_enqueue_valid;     // 当前代际是否已有样本成功入队。
+    uint32_t first_enqueue_tick;  // 当前代际首个成功入队帧的原始投递时点。
 
     uint32_t next_request_id;  // 分配控制请求编号的游标
     uint32_t control_inflight; // 尚在途的控制请求数
@@ -142,7 +145,10 @@ typedef struct
     uint32_t max_algorithm_ticks;  // 单帧算法处理的最大耗时，单位：tick
 
     uint32_t worker_progress_tick;    // 最近完成一个工作单元的tick
-    uint32_t effective_progress_tick; // 最近取得有效业务处理进展的tick
+    uint32_t effective_progress_tick; // 最近一次有效消费完成的 tick。
+    bool effective_progress_valid;   // worker 是否已有一笔有效消费记录。
+    uint32_t effective_generation;   // 该笔消费所属的运行代际。
+    uint32_t effective_sample_seq;   // 该笔消费使用的 IMU 提交序号。
 
     motion_sample_frame_t frame;             // 当前出队样本帧的工作缓冲
     motion_core_frame_result_t frame_result; // 当前帧的核心处理结果
@@ -378,6 +384,9 @@ rt_err_t motion_service_init(void)
     g_motion_shared.worker_revision = 0U;
     g_motion_shared.receive_inflight = 0U;
     g_motion_shared.admitted_generation = 0U;
+    g_motion_shared.admission_open_tick = 0U;
+    g_motion_shared.first_enqueue_valid = false;
+    g_motion_shared.first_enqueue_tick = 0U;
 
     rt_hw_interrupt_enable(level);
 
@@ -738,6 +747,8 @@ rt_err_t motion_service_get_stats(motion_service_stats_t *stats)
         /* 消费统计与版本必须从同一次发布取得。 */
         value = g_motion_published.stats;
         published_revision = g_motion_published.worker_revision;
+        value.published_run_state = g_motion_published.snapshot.state;
+        value.published_run_generation = g_motion_published.snapshot.run_generation;
     }
 
     if (rt_mutex_release(mutex) != RT_EOK)
@@ -757,6 +768,11 @@ rt_err_t motion_service_get_stats(motion_service_stats_t *stats)
     level = rt_hw_interrupt_disable();
 
     ingress = g_motion_shared.ingress;
+
+    // 代际和首帧必须成组读取，避免把旧会话首帧归给新会话。
+    value.admitted_generation = g_motion_shared.admitted_generation;
+    value.first_enqueue_valid = g_motion_shared.first_enqueue_valid;
+    value.first_enqueue_tick = g_motion_shared.first_enqueue_tick;
     current_revision = g_motion_shared.worker_revision;
     worker_busy = g_motion_shared.worker_busy;
     control_inflight = g_motion_shared.control_inflight;
@@ -772,6 +788,8 @@ rt_err_t motion_service_get_stats(motion_service_stats_t *stats)
     value.control_completed = g_motion_shared.control_completed;
     value.wake_failures = g_motion_shared.wake_failures;
     value.captured_tick = (uint32_t)rt_tick_get();
+    value.admission_open = g_motion_shared.accepting_samples;
+    value.admission_open_tick = g_motion_shared.admission_open_tick;
 
     rt_hw_interrupt_enable(level);
 
@@ -808,7 +826,9 @@ rt_err_t motion_service_get_stats(motion_service_stats_t *stats)
         if (outstanding <= (uint64_t)UINT32_MAX)
         {
             value.accounting_base_ready = true;
-            if (publication_current)
+            // 发布侧和接纳侧对齐到同一代际后，队列余量才可用于健康判定。
+            if (publication_current &&
+                value.published_run_generation == value.admitted_generation)
             {
                 value.outstanding_frames = (uint32_t)outstanding;
                 value.accounting_stable = true;
@@ -930,6 +950,14 @@ rt_err_t motion_service_submit_imu(const motion_imu_sample_t *sample)
             &g_motion_shared.ingress.enqueue_ok,
             UINT64_C(1),
             &g_motion_shared.ingress.saturated);
+
+        // 发送成功才登记首帧。STOP 期间同代际已在途的投递也可完成记账。
+        if (generation == g_motion_shared.admitted_generation &&
+            !g_motion_shared.first_enqueue_valid)
+        {
+            g_motion_shared.first_enqueue_tick = frame.enqueue_tick;
+            g_motion_shared.first_enqueue_valid = true;
+        }
 
         /*
          * 当前SDK的entry表示实际队列驻留消息数量。
@@ -1922,7 +1950,11 @@ static void motion_service_handle_control( const motion_control_message_t *messa
         /* 摘要已发布，最后才允许sensor投递新会话样本。 */
         level = rt_hw_interrupt_disable();
 
+        // 新代际与首帧清零一起生效，开门后才可能收到这个代际的帧。
         g_motion_shared.admitted_generation = generation;
+        g_motion_shared.admission_open_tick = (uint32_t)rt_tick_get();
+        g_motion_shared.first_enqueue_valid = false;
+        g_motion_shared.first_enqueue_tick = 0U;
         g_motion_shared.accepting_samples = true;
 
         rt_hw_interrupt_enable(level);
@@ -2301,7 +2333,11 @@ static rt_err_t motion_service_process_one(void)
 
     if (effective)
     {
+        // 只有两个算法都接纳本帧，才按同一帧更新进展时间和样本身份。
         g_motion_worker.effective_progress_tick = (uint32_t)end_tick;
+        g_motion_worker.effective_generation = g_motion_worker.frame.run_generation;
+        g_motion_worker.effective_sample_seq = g_motion_worker.frame.imu.imu_seq;
+        g_motion_worker.effective_progress_valid = true;
     }
 
     result = RT_EOK;
@@ -2433,7 +2469,11 @@ static rt_err_t motion_service_publish(void)
     stats->max_algorithm_ticks = g_motion_worker.max_algorithm_ticks;
 
     stats->worker_progress_tick = g_motion_worker.worker_progress_tick;
+    // 时点和身份一起发布，由读者按代际区分当前消费与旧会话历史。
     stats->effective_progress_tick = g_motion_worker.effective_progress_tick;
+    stats->effective_progress_valid = g_motion_worker.effective_progress_valid;
+    stats->effective_generation = g_motion_worker.effective_generation;
+    stats->effective_sample_seq = g_motion_worker.effective_sample_seq;
 
     snapshot->published_tick = (uint32_t)now;
     snapshot->worker_progress_tick = stats->worker_progress_tick;

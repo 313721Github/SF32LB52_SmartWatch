@@ -6,6 +6,11 @@ src = Glob('*.c')
 inc = [cwd]
 
 app_defines = []
-if GetBoardName() == 'sf32lb52-lchspi-ulp_hcpu': app_defines.append('WATCH_APP_CONFIG_ENABLED')
-group = DefineGroup('app_submodule', src, depend = [''], CPPPATH = inc,LOCAL_CPPDEFINES=app_defines,)
+if GetBoardName() == 'sf32lb52-lchspi-ulp_hcpu':
+    app_defines.extend(['WATCH_APP_CONFIG_ENABLED', 'WATCH_EVENT_HEALTH_ENABLED'])
+    health_inc = [os.path.normpath(os.path.join(cwd, '..', 'modules', 'health'))]
+else:
+    health_inc = []
+group = DefineGroup('app_submodule', src, depend = [''], CPPPATH = inc,LOCAL_CPPDEFINES=app_defines,
+                    LOCAL_CPPPATH=health_inc)
 Return('group')

@@ -37,6 +37,7 @@ src.extend(SConscript(os.path.join(cwd, 'modules/ble/SConscript'),variant_dir="m
 if GetBoardName() == 'sf32lb52-lchspi-ulp_hcpu':
     src.extend(SConscript(os.path.join(cwd, 'modules/config/SConscript'),variant_dir='modules_config',duplicate=0,))
     src.extend(SConscript(os.path.join(cwd, 'modules/brightness/SConscript'),variant_dir='modules_brightness',duplicate=0,))
+    src.extend(SConscript(os.path.join(cwd, 'modules/health/SConscript'),variant_dir='modules_health',duplicate=0,))
 
 # 2. 修复 lang_pack.h：加载多语言和字体资源
 Execute(Mkdir('gui/resource/strings')) # 确保目录存在

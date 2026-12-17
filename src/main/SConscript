@@ -1,17 +1,28 @@
 Import('RTT_ROOT')
 Import('rtconfig')
+
+import os
 from building import *
 
 cwd = GetCurrentDir()
 src = ['main.c']
+main_options = {
+    'CPPPATH': [cwd],
+}
 
-CPPPATH = [cwd]
+if GetBoardName() == 'sf32lb52-lchspi-ulp_hcpu':
+    main_options['LOCAL_CPPPATH'] = [
+        os.path.normpath(os.path.join(cwd, '..', 'modules', 'health')),
+    ]
+    main_options['LOCAL_CPPDEFINES'] = [
+        'WATCH_HEALTH_MONITOR_ENABLED',
+    ]
 
 group = DefineGroup(
     'main',
     src,
     depend=[''],
-    CPPPATH=CPPPATH
+    **main_options,
 )
 
 Return('group')

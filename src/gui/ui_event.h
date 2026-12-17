@@ -18,6 +18,7 @@ typedef enum
     UI_ACTION_OPEN_DETAIL,
     UI_ACTION_NOTICE_READY,  /* value为非零请求ID */
     UI_ACTION_NOTICE_CLOSE,  /* value为按下关闭按钮时捕获的显示ID */
+    UI_ACTION_HEALTH_PROBE,  /* 仅供已编译的健康诊断入口使用 */
     UI_ACTION_COUNT
 } ui_action_t;
 

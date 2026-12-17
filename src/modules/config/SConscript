@@ -14,7 +14,7 @@ group = DefineGroup(
      'config_ram_bd.c', 'config_store.c', 'config_service.c'],
     depend=[''],
     CPPPATH=[cwd],
-    LOCAL_CPPPATH=[lfs_dir],
+    LOCAL_CPPPATH=[lfs_dir, os.path.normpath(os.path.join(cwd, '..', 'health'))],
     LOCAL_CPPDEFINES=['LFS_CONFIG=lfs_config.h'],
 )
 Return('group')

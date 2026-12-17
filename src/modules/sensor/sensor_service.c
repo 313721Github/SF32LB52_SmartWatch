@@ -174,6 +174,8 @@ typedef struct
      */
     sensor_device_runtime_t runtime[SENSOR_DEVICE_COUNT];
 
+    sensor_health_device_t health[SENSOR_DEVICE_COUNT]; // Sensor 线程发布，getter 在短临界区复制。
+
     //通知使用位图合并,urgent用于状态失败或恢复时绕过普通500 ms限频
     rt_uint32_t notify_pending_mask;
     rt_tick_t last_notify_tick;
@@ -218,6 +220,8 @@ rt_err_t sensor_service_init(void);                                 //创建统�
 rt_bool_t sensor_service_is_running(void);                          //查询统一服务是否已经运行
 
 rt_err_t sensor_service_get_snapshot(sensor_snapshot_t *snapshot);  //把最新一致快照复制到调用者缓冲区
+
+rt_err_t sensor_service_get_health_view(sensor_health_view_t *out);                         //一次取得三器件健康副本。失败时保留 out 原值
 
 rt_err_t sensor_service_get_stats(sensor_service_stats_t *stats);   //复制统一服务累计统计
 
@@ -292,6 +296,10 @@ static rt_err_t sensor_service_imu_drdy_callback(rt_tick_t assert_tick,
 static rt_err_t sensor_service_enable_imu_drdy(void);   //在sensor线程中配置并启用IMU DRDY触发
 static rt_err_t sensor_service_disable_imu_drdy(void);  //在sensor线程中禁用PA31中断并关闭INT1路由
 static void sensor_service_apply_imu_mode_request(void); //由sensor线程执行待处理的触发模式切换请求
+
+static void sensor_service_publish_health(sensor_device_id_t device,const sensor_health_device_t *next);    //Sensor 线程发布单器件记录，临界区只做值复制
+static void sensor_service_open_health_recovery(sensor_health_device_t *next, uint32_t due_tick); //Sensor 线程在健康记录中开启一轮恢复，临界区只做值复制
+static void sensor_service_start_health_retry(sensor_device_id_t device,rt_tick_t now, bool explicit_probe);//首次通过准入时记录开始时间，显式重探可以发起或接替一轮恢复
 //---------------------------------------------------------------公开函数---------------------------------------------------------------
 /*
  * 简介：注册sensor服务的快照或状态变化通知回调。
@@ -375,6 +383,7 @@ rt_err_t sensor_service_init(void)
 
     memset(g_sensor_service.runtime,0,sizeof(g_sensor_service.runtime));
 
+    memset(g_sensor_service.health, 0, sizeof(g_sensor_service.health));
     /*
      * 故障注入和跨上下文计数可能由其他公开接口访问，
      * 因此在短临界区内恢复为默认状态。
@@ -640,6 +649,30 @@ rt_err_t sensor_service_get_snapshot(sensor_snapshot_t *snapshot)
      */
     *snapshot = candidate;
 
+    return RT_EOK;
+}
+
+rt_err_t sensor_service_get_health_view(sensor_health_view_t *out)
+{
+    if (out == RT_NULL)
+    {
+        return -RT_EINVAL;
+    }
+
+    const rt_base_t level = rt_hw_interrupt_disable();
+    if (g_sensor_service.state != SENSOR_SERVICE_STATE_RUNNING)
+    {
+        rt_hw_interrupt_enable(level);
+        return -RT_ENOSYS;
+    }
+
+    *out = (sensor_health_view_t){
+        .imu = g_sensor_service.health[SENSOR_DEVICE_IMU],
+        .mmc = g_sensor_service.health[SENSOR_DEVICE_MMC],
+        .als = g_sensor_service.health[SENSOR_DEVICE_ALS],
+    };
+
+    rt_hw_interrupt_enable(level);
     return RT_EOK;
 }
 
@@ -1474,6 +1507,60 @@ static void sensor_service_record_not_ready(sensor_device_id_t device,rt_tick_t 
     (void)rt_mutex_release(g_sensor_service.snapshot_mutex);
 }
 
+/* Sensor 线程发布单器件记录，临界区只做值复制。 */
+static void sensor_service_publish_health(sensor_device_id_t device,
+                                          const sensor_health_device_t *next)
+{
+    const rt_base_t level = rt_hw_interrupt_disable();
+    g_sensor_service.health[device] = *next;
+    rt_hw_interrupt_enable(level);
+}
+
+/* 在本地副本中建立新恢复轮次，沿用上一份完整样本。 */
+static void sensor_service_open_health_recovery(sensor_health_device_t *next,
+                                                uint32_t due_tick)
+{
+    ++next->recovery_id;
+    if (next->recovery_id == 0U)
+    {
+        ++next->recovery_id;
+    }
+
+    next->recovery_valid = true;
+    next->retry_due_tick = due_tick;
+    next->retry_started = false;
+    next->retry_started_tick = 0U;
+}
+
+/* 首次通过准入时记录开始时间，显式重探可以发起或接替一轮恢复。 */
+static void sensor_service_start_health_retry(sensor_device_id_t device,
+                                              rt_tick_t now,
+                                              bool explicit_probe)
+{
+    sensor_health_device_t next = g_sensor_service.health[device];
+
+    if (!next.recovery_valid)
+    {
+        if (!explicit_probe)
+        {
+            return;
+        }
+
+        // 当前没有恢复轮次，显式重探从现在开始。
+        sensor_service_open_health_recovery(&next, (uint32_t)now);
+    }
+
+    if (next.retry_started)
+    {
+        return; // 本轮已记录过起点，后续检查继续沿用。
+    }
+
+    next.retry_started = true;
+    next.retry_started_tick = (uint32_t)now;
+    sensor_service_publish_health(device, &next);
+}
+
+
 /*
  * 简介：记录一次器件操作失败并安排有限重试或离线重探。
  * 输入：device为目标器件；error为本次错误码；
@@ -1530,6 +1617,11 @@ static void sensor_service_record_failure(sensor_device_id_t device,rt_err_t err
 
     /* 第一份后续有效样本到达前，器件一直处于恢复过程。 */
     runtime->recovery_pending = RT_TRUE;
+
+    sensor_health_device_t health = g_sensor_service.health[device];
+    health.state = runtime->state;
+    sensor_service_open_health_recovery(&health, (uint32_t)runtime->retry_due_tick);
+    sensor_service_publish_health(device, &health);
 
     /*
      * 调度安全已经建立；锁失败只会损失本次统计和状态发布，
@@ -1719,6 +1811,19 @@ static rt_err_t sensor_service_commit_sample(sensor_device_id_t device,const voi
     status->last_success_tick = sample_tick;
     status->age_ticks = 0U;
     status->last_error = RT_EOK;
+
+    sensor_health_device_t health = g_sensor_service.health[device];
+    health.state = SENSOR_DEVICE_STATE_READY;
+    health.sample_valid = true;
+    health.sample_seq = (uint32_t)status->seq;
+    health.last_success_tick = (uint32_t)sample_tick;
+
+    health.recovery_valid = false;
+    health.retry_due_tick = 0U;
+    health.retry_started = false;
+    health.retry_started_tick = 0U;
+    // 保留 recovery_id，下一次恢复从这个身份递增。
+    sensor_service_publish_health(device, &health);
 
     /* 成功事务更新器件累计统计并清除公开连续失败计数。 */
     stats->attempt_count++;
@@ -2014,6 +2119,10 @@ static rt_err_t sensor_service_initialize_device(sensor_device_id_t device,rt_bo
      */
     runtime->next_due_tick =(device == SENSOR_DEVICE_ALS)? now + runtime->period_ticks: now;
 
+    if (device == SENSOR_DEVICE_ALS && runtime->recovery_pending == RT_TRUE)
+    {
+        runtime->retry_due_tick = runtime->next_due_tick;
+    }
 
     return RT_EOK;
 }
@@ -2064,16 +2173,20 @@ static void sensor_service_process_probe_requests(void)
          * 显式重探统一传入force。
          * IMU入口本身会重新验证身份和冻结配置。
          */
+        sensor_service_start_health_retry(SENSOR_DEVICE_IMU, rt_tick_get(), true);
         (void)sensor_service_initialize_device( SENSOR_DEVICE_IMU,RT_TRUE);
+
     }
 
     if ((mask & SENSOR_DEVICE_MASK_MMC) != 0U)
     {
+        sensor_service_start_health_retry(SENSOR_DEVICE_MMC, rt_tick_get(), true);
         (void)sensor_service_initialize_device(SENSOR_DEVICE_MMC,RT_TRUE);
     }
 
     if ((mask & SENSOR_DEVICE_MASK_ALS) != 0U)
     {
+        sensor_service_start_health_retry(SENSOR_DEVICE_ALS, rt_tick_get(), true);
         (void)sensor_service_initialize_device(SENSOR_DEVICE_ALS,RT_TRUE);
     }
 }
@@ -2107,6 +2220,8 @@ static rt_bool_t sensor_service_prepare_device(sensor_device_id_t device,rt_tick
         {
             return RT_FALSE;
         }
+
+        sensor_service_start_health_retry(device, rt_tick_get(), false);
 
         /*
          * 已超过预定重试期限时记录一次晚采。
