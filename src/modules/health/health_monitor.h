@@ -8,7 +8,9 @@
 #ifdef BSP_BLE_SIBLES
 #include "ble_service_health.h"
 #endif
-
+#ifdef WATCH_HCPU_WDT_OWNER
+#include "watchdog_hcpu.h"
+#endif
 /* 监测线程最近发布的一轮只读报告。等级和分项仅在 policy_rc 为 OK 时有效。 */
 typedef struct
 {
@@ -56,6 +58,10 @@ typedef struct
     uint32_t cfg_result_generation;      // 真实文件提交结果所属代际。
     config_commit_result_t cfg_last_commit;
     int cfg_load_error;
+
+#ifdef WATCH_HCPU_WDT_OWNER
+    watchdog_hcpu_status_t watchdog; // 本轮看门狗执行与策略状态的值副本。
+#endif
 } health_monitor_status_t;
 
 /*

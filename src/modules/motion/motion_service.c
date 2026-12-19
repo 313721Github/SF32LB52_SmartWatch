@@ -4,6 +4,9 @@
 #include "sensor_service.h"
 #include "time_service.h"
 #include "rthw.h"
+#ifdef WATCH_HCPU_WDT_TEST
+#include "watchdog_test.h"
+#endif
 
 #include <limits.h>
 #include <string.h>
@@ -201,6 +204,9 @@ static rt_err_t motion_service_test_apply(const motion_control_message_t *messag
 static void motion_service_test_end(motion_test_end_t reason);
 static void motion_service_test_poll(void);
 static bool motion_service_test_pause_active(void);
+#ifdef WATCH_HCPU_WDT_TEST
+static bool motion_service_watchdog_pause_active(void);
+#endif
 static rt_err_t motion_service_test_prepare_round(void);
 static bool motion_service_test_drop_frame(void);
 static bool motion_service_test_fail_final(void);
@@ -1527,7 +1533,13 @@ static void motion_service_thread_entry(void *parameter)
         result = motion_service_test_prepare_round();
         if (result != RT_EOK && result != -RT_EBUSY && result != -RT_ETIMEOUT)
             motion_service_enter_fault(result);
-        for (count = 0U; count < MOTION_SAMPLE_BATCH_MAX && !motion_service_test_pause_active(); count++)
+#ifdef WATCH_HCPU_WDT_TEST
+        const bool watchdog_paused = motion_service_watchdog_pause_active();
+#else
+        const bool watchdog_paused = false;
+#endif
+        for (count = 0U; count < MOTION_SAMPLE_BATCH_MAX &&
+                         !watchdog_paused && !motion_service_test_pause_active(); count++)
         {
             result = motion_service_process_one();
 
@@ -2823,6 +2835,44 @@ static bool motion_service_test_pause_active(void)
     return g_motion_worker.test.status.active &&
            g_motion_worker.test.status.kind == MOTION_TEST_PAUSE_CONSUMER;
 }
+
+#ifdef WATCH_HCPU_WDT_TEST
+/*
+ * 简介：由 Motion worker 领取并维护一次性看门狗暂停。
+ * 输入：无，使用 worker 持有的当前运行状态和代际。
+ * 返回值：本轮应跳过样本消费时返回 true。
+ * 说明：控制、状态发布和等待分支继续运行。到期或退出当前运行代际即解除暂停。
+ */
+static bool motion_service_watchdog_pause_active(void)
+{
+    static watchdog_test_record_t pause;
+    const uint32_t generation = g_motion_worker.core.snapshot.run_generation;
+    const bool running = g_motion_worker.core.snapshot.state == MOTION_SERVICE_RUNNING &&
+                         g_motion_worker.pending_stop_id == 0U;
+    const bool test_idle = !g_motion_worker.test.status.active && !motion_trace_worker_is_active();
+
+    if (pause.id != 0U)
+    {
+        if (running && test_idle && generation == pause.expected_generation &&
+            ((uint32_t)rt_tick_get() - pause.started_tick) <
+                (uint32_t)rt_tick_from_millisecond(3000))
+        {
+            return true;
+        }
+        watchdog_test_finish(pause.id);
+        pause.id = 0U;
+        return false;
+    }
+
+    const bool ready = running && test_idle &&
+                       g_motion_worker.core.source_state == MOTION_SOURCE_AVAILABLE &&
+                       g_motion_worker.core.snapshot.has_processed &&
+                       !g_motion_worker.core.input_timed_out &&
+                       (g_motion_worker.core.snapshot.quality_flags &
+                        (MOTION_QUALITY_WARMUP | MOTION_QUALITY_CONFIG_MISMATCH)) == 0U;
+    return watchdog_test_take(WATCHDOG_TEST_MOTION, generation, ready, &pause);
+}
+#endif
 
 /*
  * 简介：为FINAL试验建立同轮中途发布和消费基线。

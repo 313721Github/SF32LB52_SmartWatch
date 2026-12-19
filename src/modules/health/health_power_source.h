@@ -12,6 +12,6 @@
  *         读取失败时返回 App 快照接口的原错误码。
  * 说明：供健康监测线程调用。参数有效但快照读取失败时，两项均为 MISSING。
  */
-rt_err_t health_power_read(health_observation_t *submit, health_observation_t *result);
+rt_err_t health_power_read(health_observation_t *submit, health_observation_t *result, bool *startup_ready);
 
 #endif

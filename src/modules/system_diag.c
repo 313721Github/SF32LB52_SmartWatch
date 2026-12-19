@@ -78,6 +78,13 @@ void system_diag_print_boot_info(void)
     rt_kprintf("[BOOT][01][INFO] SDK Version: %lu.%lu.%lu\n", major, minor, revision);
 
     rt_kprintf("[BOOT][01][INFO] PMU WSR Raw: 0x%08X\n", info->pmu_wsr_raw);
+#if defined(SOC_BF0_HCPU) && defined(SOC_SF32LB52X)
+    // WSR 位须与复位前日志合看。只打印启动时捕获的原值，保留硬件现场。
+    rt_kprintf("[BOOT][WDT_WSR] wdt1=%u wdt2=%u iwdt=%u\n",
+               (unsigned int)((info->pmu_wsr_raw & PMUC_WSR_WDT1) != 0U),
+               (unsigned int)((info->pmu_wsr_raw & PMUC_WSR_WDT2) != 0U),
+               (unsigned int)((info->pmu_wsr_raw & PMUC_WSR_IWDT) != 0U));
+#endif
 
 }
 

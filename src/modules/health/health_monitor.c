@@ -2,6 +2,9 @@
 #include "health_power_source.h"
 #include "health_sensor_source.h"
 #include "health_motion_source.h"
+#ifdef WATCH_HCPU_WDT_TEST
+#include "watchdog_test.h"
+#endif
 #include "rthw.h"
 #include <string.h>
 
@@ -132,12 +135,48 @@ static void health_monitor_entry(void *parameter)
     static health_monitor_status_t next; // 唯一监测线程的工作副本，避免大报告占用线程栈。
     (void)parameter;
 
+#ifdef WATCH_HCPU_WDT_OWNER
+    uint32_t lane_mask = 0U;
+
+    for (uint32_t i = 0U; i < HEALTH_LANE_COUNT; ++i)
+    {
+        if (g_health_policy.lanes[i].enabled)
+            lane_mask |= UINT32_C(1) << i;
+    }
+
+    const watchdog_policy_rc_t wdt_begin_rc =watchdog_hcpu_owner_begin((uint32_t)rt_tick_get(), lane_mask);
+
+    if (wdt_begin_rc != WATCHDOG_POLICY_OK)
+        rt_kprintf("[HEALTH][WDT_BEGIN] rc=%d\n", (int)wdt_begin_rc);
+#endif
+
+#ifdef WATCH_HCPU_WDT_TEST
+    const rt_err_t test_rc = watchdog_test_init();
+    if (test_rc != RT_EOK)
+    {
+        rt_kprintf("[WDT][TEST_INIT] rc=%d\n", (int)test_rc);
+    }
+#endif
+
     while (1)
     {
+#ifdef WATCH_HCPU_WDT_TEST
+        watchdog_test_record_t request;
+        if (watchdog_test_take(WATCHDOG_TEST_MONITOR, 0U, true, &request))
+        {
+            // 保持调度和 IRQ 开放，仅暂停本线程的健康采样及喂狗。
+            rt_thread_mdelay(90000);
+            watchdog_test_finish(request.id);
+        }
+#endif
         const uint32_t read_begin = (uint32_t)rt_tick_get();
+
+        bool display_ready = false;
         next.power_read_rc = health_power_read(
             &g_health_observations[HEALTH_LANE_DISPLAY_SUBMIT],
-            &g_health_observations[HEALTH_LANE_DISPLAY_RESULT]);
+            &g_health_observations[HEALTH_LANE_DISPLAY_RESULT],
+            &display_ready);
+
         bool imu_available = false;
         next.sensor_read_rc = health_sensor_read(
             &g_health_observations[HEALTH_LANE_IMU],
@@ -262,6 +301,25 @@ static void health_monitor_entry(void *parameter)
             next.ble_status_tx = (health_lane_result_t){0};
 #endif
         }
+
+#ifdef WATCH_HCPU_WDT_OWNER
+        const watchdog_observation_t wdt_observation = {
+            .startup_ready = display_ready && imu_available &&
+                             next.app_read_rc == RT_EOK &&
+                             next.ui_read_rc == RT_EOK,
+            .report_rc = next.policy_rc,
+            .report = next.policy_rc == HEALTH_POLICY_OK
+                      ? &g_health_report
+                      : RT_NULL
+        };
+
+        // 驱动操作在临界区外执行，随后和健康报告一起发布。
+        watchdog_hcpu_owner_step((uint32_t)rt_tick_get(),
+                                &wdt_observation, &next.watchdog);
+#ifdef WATCH_HCPU_WDT_TEST
+        watchdog_test_update_gate(&next.watchdog);
+#endif
+#endif
 
         // 短临界区只发布值副本和有效标志，Shell 从 getter 复制后再打印。
         const rt_base_t level = rt_hw_interrupt_disable();
@@ -416,6 +474,34 @@ static int health_diag(int argc, char **argv)
                (int)status.sensor_read_rc, (int)status.motion_read_rc);
     rt_kprintf("[HEALTH][TIMING] max_gap_ticks=%u max_collect_ticks=%u\n",
                (unsigned int)status.max_gap_ticks, (unsigned int)status.max_collect_ticks);
+
+#ifdef WATCH_HCPU_WDT_OWNER
+    const watchdog_hcpu_status_t *wdt = &status.watchdog;
+
+    rt_kprintf("[HEALTH][WDT] state=%u action=%u first_fault=%u fault_lane=%u policy_rc=%d\n",
+               (unsigned int)wdt->decision.state,
+               (unsigned int)wdt->decision.action,
+               (unsigned int)wdt->decision.first_fault,
+               (unsigned int)wdt->decision.fault_lane,
+               (int)wdt->policy_rc);
+
+    rt_kprintf("[HEALTH][WDT_HW] arm_attempted=%u arm_rc=%d feed_rc=%d wdt1=%u iwdt=%u residual=%u\n",
+               (unsigned int)wdt->arm_attempted,
+               (int)wdt->arm_rc, (int)wdt->feed_rc,
+               (unsigned int)wdt->wdt1_active,
+               (unsigned int)wdt->iwdt_active,
+               (unsigned int)wdt->residual_active);
+
+    rt_kprintf("[HEALTH][WDT_RELOAD] wdt1=%u/%u iwdt=%u/%u\n",
+               (unsigned int)wdt->wdt1_reload[0], (unsigned int)wdt->wdt1_reload[1],
+               (unsigned int)wdt->iwdt_reload[0], (unsigned int)wdt->iwdt_reload[1]);
+
+    rt_kprintf("[HEALTH][WDT_FEED] count=%u last_valid=%u last_tick=%u max_gap_ticks=%u\n",
+               (unsigned int)wdt->feed_count,
+               (unsigned int)wdt->last_feed_valid,
+               (unsigned int)wdt->last_feed_tick,
+               (unsigned int)wdt->max_feed_gap_ticks);
+#endif
 
     if (status.policy_rc == HEALTH_POLICY_OK)
     {

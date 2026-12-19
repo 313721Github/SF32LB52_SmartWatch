@@ -86,3 +86,13 @@ config MESSAGE_CACHE_SIZE
 
 endmenu
 
+config WATCH_HCPU_WDT_OWNER
+    bool "Use SmartWatch health owner for HCPU watchdog"
+    depends on BF0_HCPU && SOC_SF32LB52X && BSP_USING_WDT
+    depends on !BSP_USING_WDT2_SWITCH && !RT_USING_PM
+    default n
+
+config WATCH_HCPU_WDT_TEST
+    bool "Enable one-shot HCPU watchdog diagnostics"
+    depends on WATCH_HCPU_WDT_OWNER
+    default n

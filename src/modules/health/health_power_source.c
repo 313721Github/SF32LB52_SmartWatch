@@ -14,9 +14,12 @@ static void health_power_map_phase(const power_phase_progress_t *phase, health_o
  *         读取失败时返回 App 快照接口的原错误码。
  * 说明：供健康监测线程调用。参数有效但快照读取失败时，两项均为 MISSING。
  */
-rt_err_t health_power_read(health_observation_t *submit,
-                           health_observation_t *result)
+rt_err_t health_power_read(health_observation_t *submit,health_observation_t *result, bool *startup_ready)
 {
+    if (startup_ready != RT_NULL)
+    {
+        *startup_ready = false;
+    }
     // 两个输出必须独立，避免写入结果阶段时覆盖提交阶段的观测。
     if (submit == RT_NULL || result == RT_NULL || submit == result)
     {
@@ -32,6 +35,14 @@ rt_err_t health_power_read(health_observation_t *submit,
     if (rc != RT_EOK)
     {
         return rc;
+    }
+    /* 在已有快照读取成功后，为启动窗口提供一次明确的 UI 就绪证据。 */
+    if (startup_ready != RT_NULL)
+    {
+        *startup_ready = snapshot.state == POWER_STATE_ACTIVE &&
+                        snapshot.input_ready &&
+                        !snapshot.release_pending &&
+                        snapshot.ui_snapshot_rc == RT_EOK;
     }
 
     // 从同一次发布拆出两条观测，保留 UI 受理当轮的提交终态和结果待办。
